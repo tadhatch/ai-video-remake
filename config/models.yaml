@@ -1,0 +1,42 @@
+models:
+  sdxl-dev:
+    type: image-to-image
+    family: sdxl
+    enabled: true
+    workflow: workflows/sdxl_img2img.json
+    checkpoint: sd_xl_base_1.0.safetensors
+    output_nodes: ['9']
+    defaults:
+      width: 1024
+      height: 1024
+      steps: 25
+      cfg: 6.0
+      strength: 0.65
+      sampler: euler
+      scheduler: normal
+      negative_prompt: ''
+    bindings:
+      checkpoint: [['1', ckpt_name]]
+      image: [['2', image]]
+      width: [['3', width]]
+      height: [['3', height]]
+      prompt: [['4', text]]
+      negative_prompt: [['5', text]]
+      seed: [['7', seed]]
+      steps: [['7', steps]]
+      cfg: [['7', cfg]]
+      strength: [['7', denoise]]
+      sampler: [['7', sampler_name]]
+      scheduler: [['7', scheduler]]
+      output_prefix: [['9', filename_prefix]]
+  wan-video:
+    type: video-to-video
+    family: wan
+    enabled: false
+    workflow: workflows/wan_video.json
+    # Exact GGUF files and custom nodes depend on the future validated workflow.
+    checkpoint: wan2.2-i2v-q4.gguf
+    defaults:
+      width: 640
+      height: 480
+      steps: 20

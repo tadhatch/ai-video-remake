@@ -1,0 +1,11 @@
+profiles:
+  mac-dev:
+    comfy_url: http://127.0.0.1:8188
+    runtime: native
+    device: mps
+    model_profile: sdxl-dev
+  pc-video:
+    comfy_url: http://127.0.0.1:8188
+    runtime: docker-wsl2
+    device: cuda
+    model_profile: wan-video

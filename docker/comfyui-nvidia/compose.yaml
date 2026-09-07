@@ -1,0 +1,31 @@
+services:
+  comfyui:
+    build:
+      context: .
+      args:
+        COMFYUI_REF: ${COMFYUI_REF:-v0.3.50}
+    ports:
+      - '127.0.0.1:8188:8188'
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - type: bind
+        source: ${COMFY_MODELS_DIR:?Set COMFY_MODELS_DIR}
+        target: /opt/ComfyUI/models
+        read_only: true
+      - type: bind
+        source: ${COMFY_INPUT_DIR:?Set COMFY_INPUT_DIR}
+        target: /opt/ComfyUI/input
+      - type: bind
+        source: ${COMFY_OUTPUT_DIR:?Set COMFY_OUTPUT_DIR}
+        target: /opt/ComfyUI/output
+      - type: bind
+        source: ${SOURCE_MEDIA_DIR:?Set SOURCE_MEDIA_DIR}
+        target: /source
+        read_only: true
+    restart: unless-stopped
