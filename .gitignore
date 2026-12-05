@@ -39,3 +39,15 @@ output/
 *.jpeg
 *.wav
 *.mp3
+
+# Machine-local credentials and job state
+.ssh/
+.aws/
+.netrc
+.git-credentials
+*.pem
+*.key
+*.p12
+*.pfx
+job.json
+job.yaml

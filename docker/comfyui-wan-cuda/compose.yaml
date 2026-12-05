@@ -1,0 +1,27 @@
+services:
+  comfyui:
+    image: ${WAN_CUDA_IMAGE:-local/wan-vace-cuda:phase6a}
+    platform: linux/amd64
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:${COMFY_HOST_PORT:-18188}:8188"
+      - "127.0.0.1:${TELEMETRY_HOST_PORT:-18189}:8189"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    mem_limit: ${COMFY_MEMORY_LIMIT:?Set from Windows and WSL preflight}
+    volumes:
+      - "${COMFY_MODELS_DIR:?Set model directory}:/opt/ComfyUI/models:ro"
+      - "${COMFY_INPUT_DIR:?Set input directory}:/opt/ComfyUI/input"
+      - "${COMFY_OUTPUT_DIR:?Set output directory}:/opt/ComfyUI/output"
+      - "${COMFY_STATE_DIR:?Set state directory}:/state"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8188/system_stats', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 3

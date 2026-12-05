@@ -44,7 +44,7 @@ def test_submit_persists_state_and_uncertainty():
     state, history = {}, []
     persist = lambda: history.append(dict(state))
     submit_once(SimpleNamespace(submit=lambda _: 'abc'), {}, state, persist)
-    assert history == [{'status': 'submitting'}, {'status': 'queued', 'prompt_id': 'abc'}]
+    assert history == [{'status': 'submitting'}, {'status': 'queued', 'prompt_id': 'abc', 'inference': {'job_id': 'abc'}}]
 
     def lost(_):
         raise httpx.ReadTimeout('acknowledgement lost')
@@ -74,11 +74,19 @@ def test_resource_stop_accepts_empty_interrupt_response(tmp_path, monkeypatch):
 
     calls = []
     response = httpx.Response(200, request=httpx.Request('POST', 'http://127.0.0.1/interrupt'))
-    client = SimpleNamespace(_json=lambda *_: {'queue_running': [[1, 'acknowledged']]},
-                             http=SimpleNamespace(post=lambda *a, **kw: calls.append(kw) or response))
+    from app.comfy_video import ComfyVideo
+
+    def backend(request):
+        if request.url.path == '/queue':
+            return httpx.Response(200, json={'queue_running': [[1, 'acknowledged']]})
+        calls.append(request.read())
+        return response
+
+    client = ComfyVideo('http://127.0.0.1:8188', transport=httpx.MockTransport(backend))
     sample = {'pressure_level': 2, 'disk_free_bytes': STOP['minimum_free_bytes']+1,
               'swap_used_bytes': STOP['swap_growth_bytes']}
     monkeypatch.setattr('app.native_video.sample_resource', lambda *_: sample)
     with pytest.raises(BackendExecutionError, match='Resource stopping threshold'):
         watch(client, 'acknowledged', 5, 1, tmp_path, [{'swap_used_bytes': 0}])
-    assert calls == [{'json': {'prompt_id': 'acknowledged'}}]
+    client.http.close()
+    assert calls == [b'{"prompt_id":"acknowledged"}']

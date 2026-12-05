@@ -1,24 +1,22 @@
 """Opt-in local Wan VACE clip inference, independent of still-image repair."""
-import asyncio
 import json
 import re
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
 from fractions import Fraction
 from html import escape
-from html import escape
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 import yaml
 from PIL import Image
 
-from .comfy import BackendExecutionError, ComfyClient, execution_seconds
+from .comfy import BackendExecutionError, execution_seconds
+from .comfy_video import ComfyVideo, graph, node_times, observe, validate_graph
+from .cuda_video import collect, limit_reason, loopback
 from .video_manifest import atomic_bytes
 from .video_media import check_stamp, digest, frame_inventory, probe_video
 
@@ -59,53 +57,6 @@ def select_frames(inventory, start, length, base, fps):
         raise ValueError('Clip is incomplete or source timestamps are out of order')
     return [{'index': row[0], 'source_pts': str(row[1]*base), 'pts_origin': row[2],
              'model_pts': str(i/fps), 'source_dimensions': row[4]} for i, row in enumerate(selected)]
-
-
-def graph(names, paths, width, height, seed, prompt, steps):
-    if len(paths) < 5 or len(paths) % 4 != 1 or min(width, height) < 16 or width % 16 or height % 16:
-        raise ValueError('Wan requires 16-pixel dimension multiples and 4n+1 frames')
-    nodes = {}
-
-    def add(name, kind, **inputs):
-        nodes[name] = {'class_type': kind, 'inputs': inputs}
-        return [name, 0]
-
-    model = add('model', 'UNETLoader', unet_name=names['diffusion_models']['filename'], weight_dtype='default')
-    clip = add('encoder', 'CLIPLoader', clip_name=names['text_encoders']['filename'], type='wan', device='cpu')
-    vae = add('vae', 'VAELoader', vae_name=names['vae']['filename'])
-    positive = add('positive', 'CLIPTextEncode', clip=clip, text=prompt)
-    negative = add('negative', 'CLIPTextEncode', clip=clip, text='blur, flicker, distorted geometry, text, watermark')
-    frames = [add(f'frame-{i}', 'LoadImage', image=path) for i, path in enumerate(paths)]
-    batch = frames[0]
-    for index, frame in enumerate(frames[1:], 1):
-        batch = add(f'batch-{index}', 'ImageBatch', image1=batch, image2=frame)
-    add('condition', 'WanVaceToVideo', width=width, height=height, length=len(paths), batch_size=1,
-        strength=1., positive=positive, negative=negative, vae=vae, control_video=batch)
-    latents = add('sample', 'KSampler', model=model, positive=['condition', 0], negative=['condition', 1],
-                  latent_image=['condition', 2], seed=seed, steps=steps, cfg=5.,
-                  sampler_name='euler', scheduler='simple', denoise=1.)
-    decoded = add('decode', 'VAEDecode', samples=latents, vae=vae)
-    add('save', 'SaveImage', images=decoded, filename_prefix='phase5b/wan')
-    return nodes
-
-
-def validate_graph(graph_data, schemas):
-    for node in graph_data.values():
-        kind, values = node['class_type'], node['inputs']
-        item = schemas.get(kind, {})
-        required = item.get('input', {}).get('required', {})
-        available = {**required, **item.get('input', {}).get('optional', {})}
-        if not item or not required.keys() <= values.keys() or not values.keys() <= available.keys():
-            raise ValueError(f'Incompatible schema for {kind}')
-        for key, value in values.items():
-            spec = available[key][0]
-            if isinstance(value, list):
-                source, slot = value
-                outputs = schemas.get(graph_data[source]['class_type'], {}).get('output', [])
-                if slot >= len(outputs) or outputs[slot] != spec:
-                    raise ValueError(f'Incompatible {kind}.{key} link')
-            elif isinstance(spec, list) and value not in spec and key != 'image':
-                raise ValueError(f'Unsupported value for {kind}.{key}: {value}')
 
 
 def command(*args):
@@ -179,70 +130,32 @@ def failed_report(job, error):
     atomic_bytes(job/'report.html', html.encode())
 
 
-def node_times(event_path, prompt_id):
-    if not event_path.exists():
-        return {}
-    nodes = [entry for entry in map(json.loads, event_path.read_text().splitlines())
-             if entry['type'] == 'executing' and entry['data'].get('prompt_id') == prompt_id]
-    return {a['data']['node']: round(b['epoch']-a['epoch'], 4)
-            for a, b in zip(nodes, nodes[1:]) if a['data']['node'] is not None}
-
-
-def watch(client, prompt_id, timeout, pid, job, samples):
+def watch(client, prompt_id, timeout, pid, job, samples, cuda=None):
     stop = time.monotonic()+timeout
     critical = 0
     while time.monotonic() < stop:
-        row = sample_resource(pid, job)
+        try:
+            row = collect(cuda['url']) if cuda else sample_resource(pid, job)
+        except (ValueError, httpx.HTTPError) as error:
+            row = {'epoch': time.time(), 'telemetry_error': str(error)}
         samples.append(row)
-        write(job/'resources.json', {'thresholds': STOP, 'samples': samples})
-        first, current = samples[0]['swap_used_bytes'], row['swap_used_bytes']
-        critical = critical+1 if (row['pressure_level'] or 0) >= 4 else 0
-        if (critical >= STOP['critical_samples'] or row['disk_free_bytes'] < STOP['minimum_free_bytes']
-                or (first is not None and current is not None and current-first >= STOP['swap_growth_bytes'])):
-            running = client._json('GET', 'queue')['queue_running']
-            if len(running) == 1 and running[0][1] == prompt_id:
-                response = client.http.post('interrupt', json={'prompt_id': prompt_id})
-                response.raise_for_status()
-            raise BackendExecutionError('Resource stopping threshold exceeded')
+        write(job/'resources.json', {'thresholds': cuda['limits'] if cuda else STOP, 'samples': samples})
+        if cuda:
+            reason = limit_reason(row, samples[0], cuda['limits'])
+        else:
+            first, current = samples[0]['swap_used_bytes'], row['swap_used_bytes']
+            critical = critical+1 if (row['pressure_level'] or 0) >= 4 else 0
+            exceeded = (critical >= STOP['critical_samples'] or row['disk_free_bytes'] < STOP['minimum_free_bytes']
+                        or (first is not None and current is not None and current-first >= STOP['swap_growth_bytes']))
+            reason = 'Resource stopping threshold exceeded' if exceeded else None
+        if reason:
+            client.cancel_if_running(prompt_id)
+            raise BackendExecutionError(reason)
         result = client.completed(prompt_id)
         if result is not None:
             return result
         time.sleep(STOP['sample_seconds'])
     raise TimeoutError(f'Prompt {prompt_id} may still be active')
-
-
-def observe(endpoint, client_id, job):
-    """Best-effort stage timestamps from the stock ComfyUI WebSocket."""
-    try:
-        import aiohttp
-    except ImportError:
-        return None
-    received = threading.Event()
-
-    async def listen():
-        with (job/'events.jsonl').open('a') as log:
-            async with aiohttp.ClientSession(trust_env=False) as session:
-                async with session.ws_connect(endpoint.replace('http://', 'ws://', 1)+'/ws',
-                                              params={'clientId': client_id}) as socket:
-                    async for message in socket:
-                        if message.type != aiohttp.WSMsgType.TEXT:
-                            continue
-                        received.set()
-                        payload = message.json()
-                        if payload['type'] in {'executing', 'executed', 'execution_start', 'execution_success',
-                                               'execution_error', 'execution_interrupted', 'execution_cached'}:
-                            log.write(json.dumps({'epoch': time.time(), **payload})+'\n')
-                            log.flush()
-
-    def collect():
-        try:
-            asyncio.run(listen())
-        except Exception as error:
-            (job/'observer-error.txt').write_text(str(error))
-
-    threading.Thread(target=collect, daemon=True).start()
-    received.wait(timeout=3)
-    return client_id if received.is_set() else None
 
 
 def submit_once(client, workflow, state, persist, client_id=None):
@@ -254,17 +167,26 @@ def submit_once(client, workflow, state, persist, client_id=None):
         state.update(status='uncertain', error=str(error))
         persist()
         raise
+    state.setdefault('inference', {})['job_id'] = state['prompt_id']
     state['status'] = 'queued'
     persist()
 
 
-def run(args, config, project, endpoint):
-    url = urlsplit(endpoint)
-    if url.scheme != 'http' or url.hostname not in {'127.0.0.1', 'localhost', '::1'}:
-        raise ValueError('Phase 5B requires a local loopback ComfyUI backend')
+def run(args, config, project, endpoint, device='mps'):
+    endpoint = loopback(endpoint)
+    cuda = None
+    if device == 'cuda':
+        available, paging = args.cuda_min_available_mib, args.cuda_max_paging_mib
+        if not args.cuda_telemetry or not available or available < 256 or not paging or paging < 1:
+            raise ValueError('CUDA requires a loopback telemetry endpoint and capacity-based memory and paging limits')
+        cuda = {'url': loopback(args.cuda_telemetry),
+                  'limits': {'min_available_bytes': available*2**20, 'max_paging_growth_bytes': paging*2**20,
+                             'min_free_bytes': STOP['minimum_free_bytes'], 'max_temperature_c': 83}}
+    elif device != 'mps' or not args.backend_pid or args.backend_pid < 1:
+        raise ValueError('The Mac MPS profile requires its local backend PID')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,48}', args.name):
         raise ValueError('Invalid native-video job name')
-    if not (0 <= args.seed < 2**64 and 1 <= args.steps <= 100 and args.timeout > 0 and args.backend_pid > 0):
+    if not (0 <= args.seed < 2**64 and 1 <= args.steps <= 100 and args.timeout > 0):
         raise ValueError('Invalid native-video inference settings')
     root = project/'native-video'
     job = root/args.name
@@ -274,7 +196,10 @@ def run(args, config, project, endpoint):
     source = args.source.resolve(strict=True)
     fps = Fraction(args.fps)
     models = args.models.resolve(strict=True)
-    space = storage((models, project, Path(tempfile.gettempdir()), Path('/private/var/vm')),
+    volumes = (models, project, Path(tempfile.gettempdir()))
+    if device == 'mps':
+        volumes += (Path('/private/var/vm'),)
+    space = storage(volumes,
                     minimum=STOP['minimum_free_bytes'])
     model, names = components(config/'native-video.yaml', models)
     dimensions = (args.width, args.height)
@@ -289,6 +214,8 @@ def run(args, config, project, endpoint):
             'transform': 'disable autorotation, select by decoded index, aspect-fit Lanczos and center black pad '
                          'to square pixels, one frame per model slot, constant declared playback FPS, no temporal padding',
             'backend': endpoint, 'comfy_revision': args.comfy_revision}
+    if cuda:
+        spec['cuda_telemetry'] = cuda
     if receipt.exists():
         state = json.loads(receipt.read_text())
         if state['spec'] != spec:
@@ -302,7 +229,9 @@ def run(args, config, project, endpoint):
         if not state.get('prompt_id') or state['status'] in {'failed', 'corrupt'}:
             raise ValueError('Existing attempt requires review before another submission')
     else:
-        state = {'spec': spec, 'status': 'preparing', 'resource_limits': STOP, 'storage_preflight': space}
+        state = {'spec': spec, 'status': 'preparing',
+                 'inference': {'provider': ComfyVideo.provider, 'model': model,
+                               'execution_location': 'local-workstation', 'accelerator': device}, 'resource_limits': STOP, 'storage_preflight': space}
         root.mkdir(exist_ok=True)
         job.mkdir()
         write(receipt, state)
@@ -312,19 +241,25 @@ def run(args, config, project, endpoint):
 
     samples_path = job/'resources.json'
     samples = json.loads(samples_path.read_text())['samples'] if samples_path.exists() else []
-    first = sample_resource(args.backend_pid, job)
-    if any(first[key] is None for key in ('rss_bytes', 'swap_used_bytes', 'pressure_level')):
-        raise ValueError(f'Required MPS monitoring telemetry unavailable: {first}')
-    if first['pressure_level'] >= 4 or first['disk_free_bytes'] < STOP['minimum_free_bytes']:
-        raise ValueError('System is already under resource pressure')
+    if cuda:
+        first = collect(cuda['url'])
+        reason = limit_reason(first, first, cuda['limits'])
+        if reason:
+            raise ValueError(reason)
+    else:
+        first = sample_resource(args.backend_pid, job)
+        if any(first[key] is None for key in ('rss_bytes', 'swap_used_bytes', 'pressure_level')):
+            raise ValueError(f'Required MPS monitoring telemetry unavailable: {first}')
+        if first['pressure_level'] >= 4 or first['disk_free_bytes'] < STOP['minimum_free_bytes']:
+            raise ValueError('System is already under resource pressure')
     recovering = bool(state.get('prompt_id'))
-    with ComfyClient(endpoint) as client:
+    with ComfyVideo(endpoint) as client:
         if not recovering:
-            if any(client._json('GET', 'queue').values()):
+            if not client.idle():
                 raise ValueError('Backend queue is already occupied')
-            stats = client._json('GET', 'system_stats')
-            if not any(x.get('type') == 'mps' for x in stats['devices']):
-                raise ValueError('Native Phase 5B requires MPS')
+            stats = client.runtime()
+            if not any(x.get('type') == device for x in stats['devices']):
+                raise ValueError(f'Native video requires a {device} ComfyUI backend')
             state['runtime'] = stats
             prepared = job/'source'
             prepared.mkdir()
@@ -341,9 +276,7 @@ def run(args, config, project, endpoint):
             check_stamp(source, stamp)
             workflow = graph(names, [client.upload(path) for path in paths], *dimensions,
                              args.seed, args.prompt, args.steps)
-            schemas = {kind: client._json('GET', f'object_info/{kind}').get(kind)
-                       for kind in sorted({node['class_type'] for node in workflow.values()})}
-            validate_graph(workflow, schemas)
+            schemas = client.validate(workflow)
             write(job/'workflow.json', workflow)
             write(job/'schemas.json', schemas)
             state['workflow_sha256'] = digest(job/'workflow.json')
@@ -353,13 +286,13 @@ def run(args, config, project, endpoint):
         try:
             history = client.completed(state['prompt_id']) if recovering else None
             if history is None:
-                history = watch(client, state['prompt_id'], args.timeout, args.backend_pid, job, samples or [first])
+                history = watch(client, state['prompt_id'], args.timeout, args.backend_pid, job, samples or [first], cuda)
         except BackendExecutionError as error:
             state.update(status='failed', error=str(error),
                          node_wall_seconds=node_times(job/'events.jsonl', state['prompt_id']))
             persist()
             try:
-                history = client._json('GET', f"history/{state['prompt_id']}").get(state['prompt_id'])
+                history = client.history(state['prompt_id'])
                 if history:
                     write(job/'history.json', history)
             except (ValueError, RuntimeError, httpx.HTTPError):
@@ -374,9 +307,7 @@ def run(args, config, project, endpoint):
         write(job/'history.json', history)
         state['node_wall_seconds'] = node_times(job/'events.jsonl', state['prompt_id'])
         try:
-            images = history['outputs']['save']['images']
-            if len(images) != args.length or any(x.get('type') != 'output' for x in images):
-                raise ValueError('Backend output manifest has an unexpected count or type')
+            images = client.outputs(history, args.length)
             with tempfile.TemporaryDirectory(dir=job) as scratch:
                 staging = Path(scratch)
                 frames = staging/'generated'

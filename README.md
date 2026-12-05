@@ -57,7 +57,7 @@ docker compose --env-file .env -f docker/comfyui-nvidia/compose.yaml up --build 
 
 The container publishes only `127.0.0.1:8188`, mounts model weights and original media read-only, and persists input/output in the configured external directories. The backend uses low-VRAM mode. The Dockerfile pins ComfyUI v0.3.50 and a CUDA 12.6/PyTorch 2.7.1 base for the Turing GPU; its build and GPU execution still require validation on the Windows machine. It does not install Wan custom nodes or weights.
 
-`AI_PROFILE=pc-video` selects the future Wan model, which is deliberately disabled. `wan_video.json` is a labeled placeholder, not an executable workflow. No Wan quality, speed, or 8 GB VRAM fit is claimed. SDXL transport can be exercised on the PC with `--profile pc-video --model sdxl-dev` once its checkpoint is present.
+`AI_PROFILE=pc-video` selects the future Wan model, which is deliberately disabled. `wan_video.json` is a labeled placeholder, not an executable workflow. No Wan quality, speed, or 8 GB VRAM fit is claimed. For this legacy deployment on port 8188, use `COMFY_URL=http://127.0.0.1:8188` to exercise SDXL with `--profile pc-video --model sdxl-dev`. The separate `video-native` command uses the pinned Wan VACE profile.
 
 ## Extend and test
 
@@ -897,3 +897,7 @@ checkpoints, encoded both prompts, and conditioned five 256×144 frames.
 The resource guard interrupted KSampler when swap grew by 2.54 GiB.
 The source clip, interrupted prompt receipt, and resource data are retained
 locally under `projects/pvrs/native-video/phase5b-watercolor/`.
+
+The independent [private CUDA deployment](docker/comfyui-wan-cuda/README.md)
+contains the Windows and WSL preflight commands, checkpoint transfer and
+verification, workstation-local loopback endpoints, matched smoke workload, and rollback.

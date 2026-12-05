@@ -91,11 +91,14 @@ def main(argv=None):
                 raise ValueError('Native video uses the pinned Wan VACE profile')
             profiles = yaml.safe_load((directory/'profiles.yaml').read_text())['profiles']
             profile_name = profile or os.getenv('AI_PROFILE', 'mac-dev')
-            endpoint = os.getenv('COMFY_URL') or profiles[profile_name]['comfy_url']
-            if profiles[profile_name]['device'] != 'mps':
-                raise ValueError('Phase 5B is scoped to the Mac MPS profile')
+            selected = profiles[profile_name]
+            if selected.get('inference_provider', 'comfyui') != 'comfyui':
+                raise ValueError('Unsupported native-video inference provider')
+            from .comfy_video import ComfyVideo
+            ComfyVideo.capabilities.require('video_to_video', 'asynchronous', 'cancellation', 'recovery')
+            endpoint = os.getenv('COMFY_URL') or selected['comfy_url']
             result = run(argparse.Namespace(**args), directory, resolve_project(projects_directory(), args['project']),
-                         endpoint)
+                         endpoint, profiles[profile_name]['device'])
         elif command == 'video-temporal-repair':
             result = temporal_repair_cli.execute(args, directory, projects_directory())
         elif command in postprocess_cli.COMMANDS:

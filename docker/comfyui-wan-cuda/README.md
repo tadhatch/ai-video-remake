@@ -1,0 +1,200 @@
+# Independent CUDA workstation
+
+Run both ai-video-remake and this ComfyUI container inside Ubuntu on Rasputin.
+The application reaches ports 18188 and 18189 on Ubuntu loopback. Docker
+publishes both to 127.0.0.1. Checkpoints, input staging, generated output, and
+job receipts are local to this workstation. The Mac can be powered off.
+The Mac installation has its own local ComfyUI and storage.
+
+The supplied inventory identifies Ubuntu 24.04.5 on WSL2, native Docker Engine
+29.10.1, Compose 5.8.1, Toolkit 1.20.2, and an RTX 2070 Super with 8192 MiB VRAM
+and driver 621.47. WSL has a 40 GB memory limit and 16 GB swap on the 64 GiB Windows
+host. GPU passthrough was verified on the workstation. The intended image and
+FP16 operators still require the checks below.
+
+## Ubuntu Bash — install and build
+
+Run as the regular Ubuntu user. Use the repository URL or a local copy of the
+reviewed source. The revised files must be present before building. Python
+3.12, venv support, Git and FFmpeg are prerequisites for the local CLI.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git python3.12 python3.12-venv ffmpeg curl ca-certificates
+cd "$HOME"
+git clone --branch main https://github.com/tadhatch/ai-video-remake.git
+cd ai-video-remake
+# For an existing checkout, use git pull --ff-only instead.
+python3.12 --version
+ffmpeg -version | head -1
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev,temporal]' aiohttp==3.14.5
+.venv/bin/python -m pytest -q
+```
+
+```bash
+repo="$PWD"
+wan_data="$HOME/wan-vace"
+mkdir -p "$wan_data"/{models/{diffusion_models,text_encoders,vae},input,output,state}
+cd "$repo/docker/comfyui-wan-cuda"
+cp -n .env.example .env
+```
+
+For Rasputin, create the local environment file from the template. The
+28 GiB container cap leaves nominal room below the 40 GB WSL limit. Check
+actual headroom before building with `free -h` and
+`df -h "$HOME" /var/lib/docker`. For an existing configuration, review the
+current file and apply these values as needed.
+
+```bash
+sed -i "s|/replace/wan-cuda|$wan_data|g; s/^COMFY_MEMORY_LIMIT=$/COMFY_MEMORY_LIMIT=28g/" .env
+```
+
+```bash
+docker compose config --quiet
+docker compose build comfyui
+docker compose run --rm --no-deps comfyui nvidia-smi
+docker compose run --rm --no-deps comfyui python /opt/deployment/cuda_probe.py
+docker compose run --rm --no-deps comfyui cat /opt/deployment/resolved-environment.txt
+```
+
+The intended image still pins Python 3.12.12, PyTorch 2.14.0 CUDA 12.6 and
+ComfyUI `fbed745c8d7d62573b099cd61fe51cb64b9b807e`. The probe requires the
+actual RTX 2070 Super, a wheel with `sm_75`, and finite FP16 results from
+CUDA matmul, Conv3D and SDPA. The stock workflow uses the CPU text encoder.
+These checks do not establish that the complete VACE graph fits in 8 GiB.
+[PyTorch CUDA release matrix](https://github.com/pytorch/pytorch/blob/main/RELEASE.md)
+
+Stop here for the deployment handoff. The probes exercise CUDA without
+checkpoints or native video inference.
+
+## Later phase — Ubuntu Bash checkpoint staging and local readiness
+
+Copy the three approved files manually, for example from a removable drive,
+into the matching model subdirectories. Alternatively, run the following
+explicit download command inside Ubuntu after reviewing storage. It reads
+the exact filenames and pinned revision from the existing manifest.
+
+```bash
+cd "$repo"
+.venv/bin/python - "$wan_data/models" <<'PY'
+from pathlib import Path
+import subprocess, sys, yaml
+cfg = yaml.safe_load(Path('config/native-video.yaml').read_text())
+root = Path(sys.argv[1])
+for relative in cfg['components']:
+    dest = root / relative
+    if dest.exists():
+        continue
+    partial = dest.with_suffix('.safetensors.part')
+    url = f"https://huggingface.co/{cfg['repository']}/resolve/{cfg['revision']}/split_files/{relative}"
+    subprocess.run(['curl', '-fL', '-C', '-', '-o', str(partial), url], check=True)
+    partial.rename(dest)
+PY
+cd "$repo/docker/comfyui-wan-cuda"
+docker compose run --rm -T --no-deps comfyui python /opt/deployment/verify_models.py < ../../config/native-video.yaml
+docker compose up -d --no-build
+docker compose ps
+curl -fsS http://127.0.0.1:18188/system_stats
+curl -fsS http://127.0.0.1:18188/object_info/WanVaceToVideo
+```
+
+The checkpoint set occupies 11,299,242,015 bytes (10.52 GiB). Allow roughly
+12–20 GiB for Docker layers and build cache, plus 2–4 GiB for the Python
+environment, fixtures, staging, and outputs. Treat 30–35 GiB of free Linux and
+Windows backing storage as a planning allowance. Confirm the actual image
+and cache usage with `docker system df` after the build.
+
+## Windows PowerShell — local host telemetry
+
+Run the provided observer in a dedicated PowerShell window on Rasputin. The
+following path assumes the Ubuntu registration is named `Ubuntu`. Replace
+`C:` if the WSL virtual disk resides on another Windows drive.
+
+```powershell
+& '\\wsl.localhost\Ubuntu\home\tad\ai-video-remake\docker\comfyui-wan-cuda\windows-memory.ps1' -Output '\\wsl.localhost\Ubuntu\home\tad\wan-vace\state\windows-memory.json' -WslStorageDrive 'C:'
+```
+
+## Ubuntu Bash — reproduce the five-frame workload
+
+Generate the existing synthetic fixture locally on a fresh checkout. The
+generator matches the Phase 5B scenery, frame count, and frame rate. Exact PNG
+or MP4 bytes can differ across local Pillow and FFmpeg versions. Copy the Phase
+5B fixture manually if exact source-byte parity is required.
+
+```bash
+cd "$repo"
+.venv/bin/python - <<'PY'
+from fractions import Fraction
+from pathlib import Path
+import runpy
+make = runpy.run_path('scripts/temporal-acceptance.py')['create_fixture']
+make(Path('projects/pvrs/fixtures/phase4a-controls').resolve(), Fraction(12), 4, (320, 192))
+PY
+curl -fsS http://127.0.0.1:18189/resources
+```
+
+Verify fixture upload and retrieval without inference.
+
+```bash
+.venv/bin/python - <<'PY'
+from pathlib import Path
+from app.comfy import ComfyClient
+path = Path('projects/pvrs/fixtures/phase4a-controls/truth/frame-000000009.png')
+with ComfyClient('http://127.0.0.1:18188') as client:
+    name = client.upload(path)
+    subfolder, _, filename = name.rpartition('/')
+    assert client.download({'filename': filename, 'subfolder': subfolder, 'type': 'input'}) == path.read_bytes()
+PY
+```
+
+After the live CUDA probe and model verification pass, run one matched job.
+These starting guards reserve 4 GiB of available WSL and Windows memory and
+stop at 2 GiB of paging growth, 83 °C, or unsafe container and disk headroom.
+Review the values against live idle measurements before submission.
+
+```bash
+COMFY_URL=http://127.0.0.1:18188 .venv/bin/python -m app.cli --profile pc-video video-native pvrs phase6a-watercolor \
+  --source projects/pvrs/fixtures/phase4a-controls/truth-preview.mp4 \
+  --models "$wan_data/models" --comfy-revision fbed745c8d7d62573b099cd61fe51cb64b9b807e \
+  --cuda-telemetry http://127.0.0.1:18189 \
+  --cuda-min-available-mib 4096 --cuda-max-paging-mib 2048 \
+  --start 9 --length 5 --width 256 --height 144 --fps 12 --seed 42 --steps 20 \
+  --prompt 'Watercolor painting of a sailboat on a lake, preserve the boat, horizon and camera movement, soft pigment on paper'
+```
+
+A completed run publishes its artifacts under
+`projects/pvrs/native-video/phase6a-watercolor/`. Reconcile the same known
+job ID before restarting the container if the client is interrupted. An
+unacknowledged submission requires review before any new job is started.
+
+Stop with `docker compose stop` in Ubuntu and Ctrl+C in the PowerShell observer.
+Record the built image ID or tag before updates. Roll back by setting
+`WAN_CUDA_IMAGE` to the previous local image and running
+`docker compose up -d --no-build`. Keep the workstation's mounted data.
+
+## Inference provider extension points
+
+Both profiles select ComfyUI as the provider independently of their runtime
+and accelerator. The native video profile pins components separately.
+`app/inference.py` declares provider capabilities and
+`app/comfy_video.py` owns the ComfyUI graph, schema validation, cancellation,
+and output descriptor rules. The native job records provider, model, execution
+location, accelerator and job ID alongside existing recovery fields. Future
+cost metadata can be optional.
+
+The native orchestration still uses a ComfyUI-specific observer, model
+manifest, loader schema and prompt-based receipts. Still-image generation and
+repair still call the ComfyUI client directly. For a future provider, introduce
+provider-owned request preparation, artifact transfer and opaque job handles at
+those boundaries. Keep projects, frame extraction, masks, caching, postprocessing
+and assembly local and independent. A provider may stage inputs by explicit
+transfer and return results asynchronously. Each workflow must also declare
+its narrower capabilities. The current video workflow is source-conditioned
+creative generation. Masked video repair needs its own workflow contract.
+
+A future cloud provider would require explicit selection and authorization
+before provisioning, upload, or submission. It would need account and region
+provenance, auditable cost limits, retention and cleanup controls and external
+credential handling. Local processing makes no cloud calls and does not require
+cloud credentials or connectivity once dependencies and weights are installed.
