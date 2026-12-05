@@ -8,6 +8,8 @@ from pathlib import Path
 
 import yaml
 
+from . import video_assembly_cli
+
 from .config import load_settings, projects_directory
 from .jobs import resolve_project
 from .masks import load_provider
@@ -21,13 +23,17 @@ COMMANDS = ('probe-video', 'video-init', 'video-extract', 'video-analyze',
             'video-status', 'video-resume', 'video-plan', 'video-repair-plan', 'video-repair',
             'video-repair-resume', 'video-repair-retry', 'video-repair-status', 'video-validate-outputs')
 REPAIR_COMMANDS = COMMANDS[7:]
+COMMANDS += video_assembly_cli.COMMANDS
 
 
 def register(commands):
     probe = commands.add_parser('probe-video', help='Inspect local video and stream metadata')
     probe.add_argument('source', type=Path)
     probe.add_argument('--timestamps', action='store_true', help='Include decoded frame timestamps')
+    video_assembly_cli.register(commands)
     for name in COMMANDS[1:]:
+        if name in video_assembly_cli.COMMANDS:
+            continue
         command = commands.add_parser(name)
         command.add_argument('project')
         command.add_argument('name', help='Video manifest name within the project')
@@ -202,6 +208,8 @@ def execute(command, args, config, *, profile=None, model=None):
             source = Path(yaml.safe_load((project / 'project.yaml').read_text())['source'])
         return create_manifest(directory, source)
     with Manifest.open(directory) as manifest:
+        if command in video_assembly_cli.COMMANDS:
+            return json.dumps(video_assembly_cli.execute(manifest, command, args, config), indent=2)
         if command in REPAIR_COMMANDS:
             return json.dumps(execute_repair(manifest, command, args, config, profile, model), indent=2)
         selection = select(args)

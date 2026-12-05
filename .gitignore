@@ -17,6 +17,8 @@ projects/*
 **/videos/*/frames/
 **/videos/*/masks/
 **/videos/*/report.html
+**/videos/*/assemblies/
+**/videos/*/playback.html
 models/
 checkpoints/
 input/

@@ -29,6 +29,10 @@ article,details{padding:12px;border:1px solid #414b56;border-radius:6px;margin:1
 .comparison{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:9px}
 .contact{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
 .contact figure{background:#232c38;padding:6px;border-radius:5px}
+.players{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(390px,100%),1fr));gap:12px}
+.players video{display:block;width:100%;max-height:460px;background:#0a1118}
+.transitions{display:flex;flex-wrap:wrap;gap:8px}
+.transitions button,select{background:#243041;color:inherit;border:1px solid #52677d;border-radius:5px;padding:.45em}
 .bin{flex:1;display:flex;flex-direction:column-reverse;min-width:0}
 .legend span{display:inline-block;margin:6px 12px 6px 0}.dot{display:inline-block;width:12px;height:12px;margin-right:4px}
 """
@@ -43,25 +47,33 @@ def thumbnail(image, label):
     return f'<figure><img alt="{label}" src="data:image/png;base64,{encoded}"><figcaption>{label}</figcaption></figure>'
 
 
-def timeline(manifest):
+def timeline(manifest, *, playback=False, substitutions=()):
     low, high = manifest.db.execute('SELECT min(pts), max(pts) FROM frames').fetchone()
     count = 32
     bins = defaultdict(dict)
-    query = """SELECT CAST(((pts-?)*1.0)*?/? AS INTEGER),
-               CASE WHEN extraction_status='failed' THEN 'extraction_failed' ELSE analysis_status END AS state,
-               count(*) FROM frames GROUP BY 1, 2"""
-    for column, state, frames in manifest.db.execute(query, (low, count, high - low + 1)):
-        bins[column][state] = frames
+    colors = ({'Repaired': '#3778b9', 'Skipped': '#358b66', 'Unresolved': '#ac782b'} if playback else COLORS)
+    if playback:
+        key = (manifest.setting('last_repair') or {}).get('key')
+        for row in manifest.rows():
+            column = (row['pts'] - low) * count // (high - low + 1)
+            status = playback_state(row, key, substitutions)
+            bins[column][status] = bins[column].get(status, 0) + 1
+    else:
+        query = """SELECT CAST(((pts-?)*1.0)*?/? AS INTEGER),
+                   CASE WHEN extraction_status='failed' THEN 'extraction_failed' ELSE analysis_status END,
+                   count(*) FROM frames GROUP BY 1, 2"""
+        for column, state, frames in manifest.db.execute(query, (low, count, high - low + 1)):
+            bins[column][state] = frames
     base = manifest.time_base
     bars = []
     for index in range(count):
         amounts = bins[index]
         label = ', '.join(f'{name}: {value}' for name, value in amounts.items()) or 'No frames'
-        spans = ''.join(f'<span style="flex:{value};background:{COLORS.get(name, "#677483")}"></span>'
+        spans = ''.join(f'<span style="flex:{value};background:{colors.get(name, "#677483")}"></span>'
                         for name, value in amounts.items())
         bars.append(f'<span class="bin" title="{escape(label)}">{spans}</span>')
     legend = ''.join(f'<span><i class="dot" style="background:{color}"></i>{name}</span>'
-                     for name, color in COLORS.items())
+                     for name, color in colors.items())
     return (f'<div class="timeline">{"".join(bars)}</div><p>PTS range {low} to {high} ticks '
             f'({float(low*base):.3f} to {float(high*base):.3f} s)</p><p class="legend">{legend}</p>')
 
@@ -147,7 +159,17 @@ def frame_card(manifest, row):
     return f'<article>{header}<div class="comparison">{thumbnails}</div>{detail}</article>'
 
 
-def contact_sheet(manifest):
+def playback_state(row, repair_key, substitutions):
+    if row['frame_index'] in substitutions:
+        return 'Unresolved'
+    if row['repair_status'] == 'skipped':
+        return 'Skipped'
+    if row['repair_status'] == 'completed' and row['repair_key'] == repair_key:
+        return 'Repaired'
+    return 'Unresolved'
+
+
+def contact_sheet(manifest, *, playback=False, substitutions=()):
     boundary = manifest.db.execute("""SELECT before.frame_index FROM frames before
         JOIN frames after ON after.frame_index=before.frame_index+1
         WHERE (before.repair_status='completed' AND after.repair_status='skipped')
@@ -159,10 +181,12 @@ def contact_sheet(manifest):
     start = max(0, boundary[0]-3) if boundary else 0
     rows = manifest.db.execute('SELECT * FROM frames WHERE frame_index>=? ORDER BY frame_index LIMIT 12', (start,))
     figures = []
+    repair_key = (manifest.setting('last_repair') or {}).get('key')
     for row in rows:
-        label = f'{row["frame_id"]} · {float(row["pts"] * manifest.time_base):.3f} s · {row["repair_status"]}'
+        state = playback_state(row, repair_key, substitutions) if playback else row['repair_status']
+        label = f'{row["frame_id"]} · {float(row["pts"] * manifest.time_base):.3f} s · {state}'
         try:
-            if row['repair_status'] == 'completed':
+            if state in ('completed', 'Repaired'):
                 path = project_file(manifest, row['output_path'])
                 if digest(path) != row['output_sha256']:
                     raise OSError('Repaired output hash changed')
@@ -177,7 +201,7 @@ def contact_sheet(manifest):
     return f'<div class="contact">{"".join(figures)}</div>'
 
 
-def report(manifest, summary):
+def report(manifest, summary, *, playback='', filename='report.html', substitutions=()):
     metadata = manifest.metadata
     stream = metadata['video']
     errors = manifest.db.execute(
@@ -219,16 +243,17 @@ def report(manifest, summary):
     cards = ''.join(frame_card(manifest, row) for row in example_rows(manifest))
     html = f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · Video frame plan</title><style>{CSS}</style><body>
-<h1>{title} · Video frame plan</h1>
+<title>{title} · {"Playback" if playback else "Video frame plan"}</title><style>{CSS}</style><body>
+<h1>{title} · {"Playback" if playback else "Video frame plan"}</h1>
 <p>{escape(stream.get('codec_name', 'Unknown codec'))} · {stream['width']} × {stream['height']} ·
 {len(metadata['audio'])} audio · {len(metadata['subtitles'])} subtitle streams ·
 presentation time base {manifest.time_base}</p>
 <div class="metrics">{counters}</div>
-<h2>Timeline and frame status</h2>{timeline(manifest)}
+<h2>Timeline and frame status</h2>{timeline(manifest, playback=bool(playback), substitutions=substitutions)}
 <p>Repair states · {escape(repair_counts)}</p>
 {repair_progress}
-<h2>Consecutive frames</h2>{contact_sheet(manifest)}
+{playback}
+<h2>Consecutive frames</h2>{contact_sheet(manifest, playback=bool(playback), substitutions=substitutions)}
 <h2>Workload and storage</h2>
 <table><tbody>{estimates}</tbody></table>
 <details><summary>Full counts, planning settings and estimate basis</summary>
@@ -239,6 +264,6 @@ presentation time base {manifest.time_base}</p>
 <table><thead><tr><th>Frame</th><th>PTS</th><th>Diagnostic</th></tr></thead><tbody>{rows}{failed_rows}</tbody></table>
 <details><summary>Source metadata including audio, subtitles, rotation and color</summary>
 <pre>{escape(json.dumps(metadata, indent=2))}</pre></details></body></html>"""
-    destination = manifest.artifact('report.html')
+    destination = manifest.artifact(filename)
     atomic_bytes(destination, html.encode())
     return destination

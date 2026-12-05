@@ -1,0 +1,10 @@
+preview:
+  crf: 19
+  preset: medium
+  audio: auto
+comparison:
+  crf: 19
+  preset: medium
+  audio: auto
+master:
+  audio: auto

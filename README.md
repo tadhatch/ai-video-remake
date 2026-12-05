@@ -594,3 +594,89 @@ with source, mask and repaired crops, original timestamps, timing, and
 verification. Skipped and repaired outputs retain the original frame indices.
 This phase runs independent still-image repairs and does not encode an
 output video.
+
+## Timeline-preserving video assembly
+
+Phase 3C assembles existing frame outputs locally with FFmpeg and verifies
+them with FFprobe. It reads the existing repair receipts and never calls the
+inference backend. The commands below use the already repaired VFR and
+sailboat fixtures in `pvrs`.
+
+```sh
+ai-video-remake video-assembly-plan pvrs phase3b-vfr --output-profile preview
+ai-video-remake video-assemble pvrs phase3b-vfr --output-profile preview
+ai-video-remake video-assemble pvrs phase3b-vfr --output-profile master
+ai-video-remake video-assemble pvrs phase3b-motion --output-profile comparison
+ai-video-remake video-assemble pvrs phase3b-motion --output-profile comparison \
+  --output-name diagnostic --magnify --show-masks --annotate
+ai-video-remake video-assembly-verify pvrs phase3b-vfr --output-name master
+ai-video-remake video-assembly-status pvrs phase3b-motion
+open projects/pvrs/videos/phase3b-motion/playback.html
+```
+
+The **preview** is H.264 MP4 at the coded source resolution with CRF and
+preset defaults from `config/assembly.yaml`. Override them with `--crf`
+and `--preset`. The preview copies supported audio, transcodes unsupported
+audio to AAC, and carries supported text subtitles as MP4 timed text.
+`--audio auto|copy|aac|omit` selects the audio policy. The **master** is
+FFV1 in Matroska. It copies compatible audio and subtitles and verifies
+decoded RGB(A) samples against the selected PNGs. When MP4 gapless audio
+trim would be lost in Matroska, `auto` preserves the decoded interval as PCM.
+The **comparison** is a
+labeled side-by-side H.264 MP4 using one synchronized audio track. Its
+diagnostic flags add a fixed crop around the mask union, a mask overlay,
+or the frame index and source presentation timestamp. Ordinary previews and
+masters have no overlays. Every receipt lists stream actions and reasons
+for omissions, plus timing and payload checks where applicable.
+
+Strict assembly requires a current verified repair or a successful empty
+mask for every frame. It checks output, source-image and approval identities.
+`video-assemble --dry-run` prints the plan and storage estimate. Use
+`--partial-preview` explicitly to substitute valid original PNGs for
+unresolved frames in a preview or comparison. The plan and report list each
+substitution. A missing or corrupt original still prevents assembly.
+
+Assembly uses the recorded integer PTS and rational time base. The first
+video PTS and the start times of retained audio and subtitles establish a
+common output origin. Relative starts are preserved when a source has a
+nonzero start. FFmpeg's concat timestamps are rounded to microseconds
+from absolute offsets before differencing, so rounding does not accumulate
+across frames. MP4 uses a microsecond video track timescale. Matroska
+uses millisecond container ticks with the current FFmpeg muxer. The verifier
+checks decoded frame order and count, each presentation timestamp and
+playback interval, the final frame duration, and the container endpoint.
+In MP4, packet durations reflect the playback interval through the next
+PTS. The lossless master also verifies source packet durations when they
+are recorded. A VFR source can hold an image longer than its packet
+duration when there is a gap before the next PTS.
+
+Outputs live under `projects/pvrs/videos/<name>/assemblies/<output-name>/`.
+Each verified publication has a generation directory with its video and
+JSON receipt. The active generation changes atomically after verification.
+Use `--replace` to publish a new version under the same name. Earlier
+generations remain available. Interrupted attempts leave the existing
+publication intact. The assembler reads existing PNGs directly. Temporary
+storage is primarily the in-progress video, input lists, and small diagnostic
+layers for optional overlays. It prints a storage estimate before encoding.
+
+`playback.html` is separate from the earlier frame-analysis report. It links
+the local files, embeds browser-compatible videos, and includes slow
+playback and seek buttons at repair/skip transitions. For a source format
+the browser cannot play, the comparison player provides synchronized
+original and repaired panels. `video-playback-report` regenerates the page.
+
+H.264 previews require even dimensions and eight-bit SDR frames without
+alpha. The lossless master supports the extracted RGB(A) layouts including
+16-bit PNGs, and retains compatible rotation, sample aspect ratio, and color
+metadata. Preview color is encoded as limited-range BT.709 YUV. Comparison
+requires unrotated square pixels. Reflected display matrices and HDR preview
+tone mapping are outside this phase. Audio transcoding can add a codec-frame
+amount of padding, which the verifier checks separately from video timing.
+
+To regenerate the acceptance previews, masters, and comparisons and verify
+their PTS, durations, source hashes, lossless samples, and stream actions
+without an inference backend:
+
+```sh
+python scripts/video-assembly-acceptance.py --project pvrs
+```
