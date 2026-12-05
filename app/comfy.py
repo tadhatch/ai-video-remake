@@ -36,6 +36,27 @@ class ComfyClient:
             raise RuntimeError(f'Workflow rejected: {result}')
         return result['prompt_id']
 
+    def validate_inpaint_schema(self, checkpoint, unet):
+        def schema(node):
+            entry = self._json('GET', f'object_info/{node}').get(node)
+            if not entry:
+                raise ValueError(f'ComfyUI does not expose {node}')
+            return entry['input']['required'], entry['output']
+
+        inputs, outputs = schema('CheckpointLoaderSimple')
+        if checkpoint not in inputs.get('ckpt_name', [[]])[0] or outputs != ['MODEL', 'CLIP', 'VAE']:
+            raise ValueError(f'ComfyUI cannot load CLIP and VAE from {checkpoint}')
+        inputs, outputs = schema('UNETLoader')
+        if (unet not in inputs.get('unet_name', [[]])[0] or outputs != ['MODEL']
+                or 'default' not in inputs.get('weight_dtype', [[]])[0]):
+            raise ValueError(f'ComfyUI cannot load dedicated diffusion model {unet}')
+        inputs, outputs = schema('InpaintModelConditioning')
+        required = {'positive': 'CONDITIONING', 'negative': 'CONDITIONING', 'vae': 'VAE',
+                    'pixels': 'IMAGE', 'mask': 'MASK', 'noise_mask': 'BOOLEAN'}
+        if ({key: value[0] for key, value in inputs.items()} != required
+                or outputs != ['CONDITIONING', 'CONDITIONING', 'LATENT']):
+            raise ValueError('ComfyUI exposes an incompatible InpaintModelConditioning schema')
+
     def wait(self, prompt_id, timeout=1800, interval=1):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

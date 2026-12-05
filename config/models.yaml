@@ -54,6 +54,21 @@ models:
   sdxl-photo-inpaint:
     <<: *sdxl_inpaint
     checkpoint: juggernautXL_ragnarok.safetensors
+  sdxl-dedicated-inpaint:
+    <<: *sdxl_inpaint
+    checkpoint: juggernautXL_ragnarok.safetensors
+    workflow: workflows/sdxl_dedicated_inpaint.json
+    diffusion_model:
+      filename: sdxl-inpainting-0.1-fp16.safetensors
+      repository: diffusers/stable-diffusion-xl-1.0-inpainting-0.1
+      revision: 115134f363124c53c7d878647567d04daf26e41e
+      url: https://huggingface.co/diffusers/stable-diffusion-xl-1.0-inpainting-0.1/resolve/115134f363124c53c7d878647567d04daf26e41e/unet/diffusion_pytorch_model.fp16.safetensors
+      size_bytes: 5135178560
+      sha256: 6470840731e98cc16713ddf3ac7ee458c9fdbcb881a98c6727cd4a938f227d3f
+    bindings:
+      <<: *sdxl_bindings
+      mask: [['3', image]]
+      diffusion_model: [['12', unet_name]]
   wan-video:
     type: video-to-video
     family: wan

@@ -1,6 +1,7 @@
 """Plan, run, and resume local regional quality comparisons."""
 import argparse
 from dataclasses import asdict
+from contextlib import nullcontext
 import hashlib
 from itertools import chain
 import json
@@ -139,10 +140,12 @@ def completed_result(project, record):
     return metadata['status'] in ('completed', 'skipped') and metadata.get('outside_mask_verified', False)
 
 
-def run_cases(path, manifest, runtime, project, provider, *, cold_start=False, timeout=1800):
+def run_cases(path, manifest, runtime, project, provider, *, cold_start=False, timeout=1800,
+              monitor=None, selected_cases=None):
     results = manifest['results']
     first = True
-    for case in manifest['cases']:
+    cases = manifest['cases'] if selected_cases is None else selected_cases
+    for case in cases:
         attempts = results.setdefault(case['id'], [])
         if attempts and completed_result(project, attempts[-1]):
             attempts[-1]['status'] = 'completed'
@@ -163,11 +166,12 @@ def run_cases(path, manifest, runtime, project, provider, *, cold_start=False, t
         config = manifest['config']
         files = case['fixtures']
         try:
-            repair_job(runtime.projects, project.name, path.parent / files['damaged'], provider,
-                       path.parent / files['mask'], options=repair_options(config, values),
-                       load_inference=lambda: runtime, prompt=case['settings']['prompt'], seed=config['seed'],
-                       preview=True, show_plan=True, timeout=timeout, on_job_created=save_job,
-                       **generation_options(config, values))
+            with monitor(attempt) if monitor is not None else nullcontext():
+                repair_job(runtime.projects, project.name, path.parent / files['damaged'], provider,
+                           path.parent / files['mask'], options=repair_options(config, values),
+                           load_inference=lambda: runtime, prompt=case['settings']['prompt'], seed=config['seed'],
+                           preview=True, show_plan=True, timeout=timeout, on_job_created=save_job,
+                           **generation_options(config, values))
         except KeyboardInterrupt:
             attempt['status'] = 'interrupted'
             raise
@@ -182,7 +186,7 @@ def run_cases(path, manifest, runtime, project, provider, *, cold_start=False, t
             if any('prompt_id' in request for request in metadata.get('requests', [])):
                 first = False
         print(f"{case['id']} {case['stage']}: {attempt['status']}", flush=True)
-    return any(attempts[-1]['status'] != 'completed' for attempts in results.values())
+    return any(results[case['id']][-1]['status'] != 'completed' for case in cases)
 
 
 def main(argv=None):

@@ -68,8 +68,18 @@ def track_job(job, metadata, status, **fields):
 
 
 def render_inpaint_workflow(settings, parameters):
-    return render_workflow(settings, {key: value for key, value in parameters.items()
-                                      if key not in ('width', 'height')})
+    bindings = {key: value for key, value in parameters.items() if key not in ('width', 'height')}
+    if 'diffusion_model' in settings.model:
+        bindings['diffusion_model'] = settings.model['diffusion_model']['filename']
+    return render_workflow(settings, bindings)
+
+
+def model_components(model):
+    checkpoint = {'filename': model['checkpoint']}
+    checkpoint.update(model.get('checkpoint_identity', {}))
+    return {'diffusion_model': model.get('diffusion_model', checkpoint),
+            'text_encoder_clip_l': checkpoint, 'text_encoder_openclip_big_g': checkpoint,
+            'vae': checkpoint}
 
 
 def infer_image(settings, parameters, input_paths, job, metadata, request, timeout):
@@ -77,6 +87,10 @@ def infer_image(settings, parameters, input_paths, job, metadata, request, timeo
     if url.scheme not in ('http', 'https') or url.hostname not in ('localhost', '127.0.0.1', '::1'):
         raise ValueError('Inpainting requires a local loopback ComfyUI endpoint')
     with ComfyClient(settings.comfy_url) as client:
+        dedicated = settings.model.get('diffusion_model')
+        if dedicated and not metadata.get('backend_schema_verified'):
+            client.validate_inpaint_schema(settings.model['checkpoint'], dedicated['filename'])
+            metadata['backend_schema_verified'] = True
         parameters.update(image=client.upload(input_paths[0]), mask=client.upload(input_paths[1]))
         graph = render_inpaint_workflow(settings, parameters)
         request.update(status='submitting', workflow=graph, parameters=parameters)
@@ -268,6 +282,7 @@ def repair_job(projects, project_name, frame, provider, mask_path=None, *,
                 metadata['inference_plan'] = asdict(regions[0].canvas)
             track_job(job, metadata, 'analyzed', profile=runtime.profile_name, runtime=runtime.profile,
                       model=runtime.model_name, model_config=runtime.model, comfy_url=runtime.comfy_url,
+                      model_components=model_components(runtime.model),
                       parameters=parameters, feathering={'radius_pixels': options.feather_radius,
                       'method': 'clipped_gaussian' if options.feather_radius else 'disabled'})
             repaired = execute_regions(runtime, job, metadata, project_name, source, mask,

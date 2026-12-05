@@ -374,3 +374,62 @@ reference. A plausible replacement texture can score differently from a
 pixel-faithful repair. Compare texture and line continuity in the contact sheets
 when choosing settings. Larger canvases increase work and can change the
 generated geometry.
+
+### Dedicated SDXL inpainting comparison
+
+The opt-in `sdxl-dedicated-inpaint` model loads the official SDXL Inpainting
+0.1 FP16 UNet from ComfyUI's `models/diffusion_models/` directory as
+`sdxl-inpainting-0.1-fp16.safetensors`. It reuses the two SDXL text encoders
+and VAE from `juggernautXL_ragnarok.safetensors`. The model profile pins the
+official source revision, file size, and SHA-256. ComfyUI conditions on the
+masked source and binary mask through `InpaintModelConditioning`. Application
+compositing still uses the approved source-resolution mask and verifies saved
+pixels outside it. The dedicated profile checks the local server's loader
+and conditioner schemas before submitting its first request.
+
+```sh
+ai-video-remake --profile mac-dev --model sdxl-dedicated-inpaint inpaint pvrs \
+  --frame "$frame" --mask "$mask" --strategy regional \
+  --regional-min-edge 384 --width 512 --height 512 --context-padding 64 \
+  --prompt 'repair the damage and continue the surrounding texture and edges' \
+  --steps 12 --strength 0.85 --cfg 5.5 --seed 42
+```
+
+The paired benchmark uses the saved Phase 2A.1 brick and photographic
+landscape fixtures in `pvrs`. It checks fixture hashes and compares identical
+crop plans and generation settings. Start each model's 384-pixel sequence
+against a fresh local ComfyUI process. Set `backend_pid` to that process ID
+and `checkpoint_file` to the local Juggernaut checkpoint path to record its
+hash. Pass `--backend-log` to collect weight-load events from a timestamped
+ComfyUI log with Unix epoch seconds at the start of each line.
+
+```sh
+python -m app.inpaint_comparison --project pvrs
+python -m app.inpaint_comparison --project pvrs --live latent --cold-start \
+  --backend-pid "$backend_pid" --checkpoint-file "$checkpoint_file"
+# Restart ComfyUI and update backend_pid for the dedicated arm.
+python -m app.inpaint_comparison --project pvrs --live dedicated --cold-start \
+  --backend-pid "$backend_pid" --checkpoint-file "$checkpoint_file"
+python -m app.inpaint_comparison --project pvrs --report-only
+```
+
+After a model's completed 384-pixel run, `--edge 512` can be measured
+against the same running process. The live benchmark checks that the
+384-pixel jobs had at least 20% free memory on the macOS pressure query and
+that swap use rose by at most 256 MiB per job. Keep the desktop load similar
+across models. Measurements use sampled backend RSS and system swap, so short
+memory spikes may fall between samples. The paired report and its manifest
+are saved in `projects/pvrs/benchmarks/dedicated-inpainting/`.
+
+On the 16 GB M1 Pro, all six matched 384-pixel jobs completed and preserved
+every pixel outside the masks. The dedicated workflow added a blue patch on
+brick and lost the landscape ridge. Its lower landscape pixel error came
+with higher boundary error and visible shoreline artifacts. Juggernaut XL
+remains the preferred default. The dedicated profile is experimental.
+
+The dedicated cold brick job took 199 s versus 104 s for the latent-mask
+workflow. The warm-process brick jobs took 182 s and 18 s respectively.
+ComfyUI reloaded the dedicated UNet under memory pressure. The minimum
+system-free reading reached 11% during dedicated inference, and swap rose
+by up to 7.4 GiB within a job. The comparison stopped at 384 pixels.
+CUDA was not tested.

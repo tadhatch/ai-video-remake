@@ -138,6 +138,14 @@ def formatted(value):
     return f'{value:.3f}' if isinstance(value, float) else '—' if value is None else str(value)
 
 
+def backend_execution_seconds(request):
+    messages = request.get('history', {}).get('status', {}).get('messages', [])
+    times = {name: event.get('timestamp') for name, event in messages
+             if name in ('execution_start', 'execution_success')}
+    start, end = times.get('execution_start'), times.get('execution_success')
+    return (end - start) / 1000 if start is not None and end is not None else None
+
+
 def metric_table(metrics, initial):
     names = {'mae': 'Masked MAE', 'psnr_db': 'Masked PSNR (dB)', 'ssim': 'Masked tile SSIM',
              'boundary_mae': 'Boundary gradient MAE', 'outside_changed_pixels': 'Unmasked pixels changed',
@@ -150,7 +158,8 @@ def metric_table(metrics, initial):
 
 def job_label(case):
     v = case['values']
-    return (f"{v['regional_min_edge'] or 'Native'} px · context {v['context_padding']} · "
+    label = f"{case['label']} · " if 'label' in case else ''
+    return (f"{label}{v['regional_min_edge'] or 'Native'} px · context {v['context_padding']} · "
             f"feather {v['feather_radius']} · denoise {v['strength']} · {v['steps']} steps · CFG {v['cfg']}")
 
 
@@ -171,6 +180,23 @@ def case_details(asset, case, attempt, metadata, images, plan_image, initial, ou
     head += (f'<p>Job wall time {formatted(timing)} s ({escape(attempt.get("timing", ""))}). '
              f'Request wall time {req_times or "—"} s. Cache {escape(cache)}. '
              f'Outside-mask verification {"passed" if verified else "unverified"}.</p>')
+    memory = attempt.get('memory')
+    if memory:
+        head += (f'<p>Peak backend RSS {formatted(memory["peak_backend_rss_mib"])} MiB. '
+                 f'Lowest system memory-free reading {formatted(memory["minimum_system_free_pct"])}%. '
+                 f'Swap start / peak / end {formatted(memory["swap_start_mib"])} / '
+                 f'{formatted(memory["swap_peak_mib"])} / {formatted(memory["swap_end_mib"])} MiB.</p>')
+    backend = attempt.get('backend_timing')
+    if backend:
+        execution = ', '.join(formatted(backend_execution_seconds(r))
+                              for r in metadata.get('requests', [])) or '—'
+        setup = ', '.join(map(formatted, backend['backend_prompt_setup_seconds'])) or '—'
+        loads = ', '.join(map(formatted, backend['logged_weight_load_seconds'])) or '—'
+        head += (f'<p>Backend execution {execution} s. Setup through first sampling progress {setup} s. '
+                 f'Logged weight load events {loads} s.</p>')
+    identities = metadata.get('model_components', case.get('model_components'))
+    if identities:
+        head += f'<h4>Model components</h4><pre>{escape(yaml.safe_dump(identities, sort_keys=False))}</pre>'
     settings = metadata.get('parameters', case['settings'])
     settings = {**case['settings'], **settings}
     head += f'<pre>{escape(yaml.safe_dump(settings, sort_keys=False))}</pre>'
@@ -199,6 +225,7 @@ def generate_report(directory, project, manifest):
     assets = {}
     asset = partial(image_asset, assets)
     results = manifest['results']
+    paired = manifest['mode'] == 'paired'
     fixtures = list(dict.fromkeys(case['fixture'] for case in manifest['cases']))
     sections = []
     for fixture in fixtures:
@@ -211,7 +238,7 @@ def generate_report(directory, project, manifest):
         overview = ''.join(figure(asset, image, text) for image, text in
                            ((reference, 'Undamaged reference'), (damaged, 'Damaged input'),
                             (overlay, 'Approved mask overlay')))
-        cards, details, measurements = {}, [], []
+        cards, details, measurements, outputs = {}, [], [], {}
         components = connected_components(mask)
         reference_crop = repair_crop(reference, components[0].box, 24) if components else reference
         reference_card = ('<figure class="card">' + asset(reference_crop, 'Ground truth') +
@@ -227,6 +254,8 @@ def generate_report(directory, project, manifest):
             output_path = job / 'image-000.png' if job else None
             completed = attempt.get('status') == 'completed' and output_path and output_path.is_file()
             output = read_image(output_path) if completed else None
+            if output is not None:
+                outputs[case['id']] = output
             metrics = quality_metrics(reference, damaged, output, mask) if output is not None else {}
             preview = output if output is not None else plan_image
             if components:
@@ -238,11 +267,20 @@ def generate_report(directory, project, manifest):
                                  f'{escape(job_label(case))}</a><br>{status}</figcaption></figure>')
             details.append(case_details(asset, case, attempt, metadata, images, plan_image, initial, output, metrics))
             dims = ' + '.join(f'{r.canvas.width}×{r.canvas.height}' for r in regions)
+            memory = attempt.get('memory', {})
+            resource_columns = ''
+            if paired:
+                start, peak = memory.get('swap_start_mib'), memory.get('swap_peak_mib')
+                swap_growth = peak - start if start is not None and peak is not None else None
+                resource_columns = (f'<td>{formatted(memory.get("peak_backend_rss_mib"))}</td>'
+                                    f'<td>{formatted(memory.get("minimum_system_free_pct"))}</td>'
+                                    f'<td>{formatted(swap_growth)}</td>')
             measurements.append(
                 f'<tr><th>{escape(job_label(case))}</th><td>{status}</td><td>{dims}</td>'
                 f'<td>{formatted(metadata.get("elapsed_seconds"))} {escape(attempt.get("timing", ""))}</td>'
                 f'<td>{escape(metadata.get("mask_cache", {}).get("status", "—"))}</td>'
-                f'<td>{"Passed" if metadata.get("outside_mask_verified") else "—"}</td></tr>')
+                f'<td>{"Passed" if metadata.get("outside_mask_verified") else "—"}</td>'
+                f'{resource_columns}</tr>')
             if len(attempts) > 1:
                 history = '; '.join(item['status'] + (': ' + item['error'] if item.get('error') else '')
                                     for item in attempts[:-1])
@@ -250,18 +288,28 @@ def generate_report(directory, project, manifest):
         strips = []
         titles = {'regional_min_edge': 'Resolution', 'context_padding': 'Context',
                   'feather_radius': 'Feathering', 'strength': 'Denoising', 'steps': 'Steps', 'cfg': 'CFG'}
+        if paired:
+            titles = {case['stage']: (f'{case["values"]["regional_min_edge"]} px cold-start repeat'
+                                     if case['stage'].startswith('cold') else
+                                     f'{case["values"]["regional_min_edge"]} px matched workflow comparison')
+                      for case in cases}
         for stage, title in titles.items():
             matching = [case for case in cases if case['stage'] == stage]
             if matching:
-                subjects = sorted([cases[0], *matching], key=lambda case: case['values'][stage])
+                subjects = matching if paired else sorted(
+                    [cases[0], *matching], key=lambda case: case['values'][stage])
                 gallery = reference_card + ''.join(cards[case['id']] for case in subjects)
                 strips.append(f'<h3>{title} contact sheet</h3><div class="strip contact">{gallery}</div>')
+                if paired and all(case['id'] in outputs for case in subjects):
+                    strips.append(paired_repairs(asset, reference, damaged, mask, components, subjects, outputs))
         if not strips:
             strips.append('<h3>Baseline contact sheet</h3>'
                           f'<div class="strip contact">{reference_card}{cards[cases[0]["id"]]}</div>')
+        resource_columns = ('<th>Peak RSS (MiB)</th><th>Min free (%)</th><th>Max swap rise (MiB)</th>'
+                            if paired else '')
         measurements = ('<h3>Execution</h3><table><thead><tr><th>Setting</th><th>Status</th>'
                         '<th>Canvases</th><th>Job wall time (s)</th><th>Cache</th><th>Outside-mask check</th>'
-                        f'</tr></thead><tbody>{"".join(measurements)}</tbody></table>')
+                        f'{resource_columns}</tr></thead><tbody>{"".join(measurements)}</tbody></table>')
         sections.append(f'<section><h2>{escape(fixture.title())}</h2><div class="strip">{overview}</div>'
                         f'{"".join(strips)}{measurements}{"".join(details)}</section>')
     start = ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
@@ -275,6 +323,16 @@ def generate_report(directory, project, manifest):
              '<p>Boundary error measures RGB gradient error across approved/unapproved neighbor pairs. '
              'SSIM averages populated 8×8 tiles using only approved pixels. Request wall time includes transfer, '
              'queueing and backend execution. The first request may include checkpoint load.</p>')
+    if manifest['mode'] == 'paired':
+        start += ('<p>Backend RSS is sampled resident process memory. The system-free percentage comes '
+                  'from macOS memory_pressure. Backend setup includes loading, encoding and other '
+                  'work through the first recorded sampling progress. Weight load times cover individual '
+                  'events logged by ComfyUI.</p>')
+        observations = manifest.get('observations', [])
+        if observations:
+            start += ('<section><h2>Visual review</h2><ul>' +
+                      ''.join(f'<li>{escape(observation)}</li>' for observation in observations) +
+                      '</ul></section>')
     path = directory / 'report.html'
     temporary = directory / 'report.html.tmp'
     temporary.write_text(start + ''.join(sections) + '<script type="application/json" id="assets">' +
@@ -282,3 +340,21 @@ def generate_report(directory, project, manifest):
                          encoding='utf-8')
     temporary.replace(path)
     return path
+
+
+def paired_repairs(asset, reference, damaged, mask, components, cases, outputs):
+    pairs = [(outputs[case['id']], case['label']) for case in cases]
+    full = ''.join(figure(asset, image, label) for image, label in
+                   [(reference, 'Ground truth'), (damaged, 'Damaged'), *pairs])
+    repairs = [f'<details><summary>Full-frame outputs</summary><div class="strip">{full}</div></details>']
+    for index, component in enumerate(components, 1):
+        images = [(reference, 'Ground truth'), (damaged, 'Damaged'), *pairs]
+        for output, label in pairs:
+            delta = ImageChops.difference(reference, output).point(lambda value: min(value * 3, 255))
+            images.append((Image.composite(delta, Image.new('RGB', mask.size), mask), f'{label} error ×3'))
+        gallery = ''.join(figure(asset, repair_crop(image, component.box, 14), label)
+                          for image, label in images)
+        repairs.append(f'<div class="zoom"><h4>Repair {index} · edge and geometry</h4>'
+                       '<button type="button" aria-pressed="false">Show at 2×</button>'
+                       f'<div class="strip">{gallery}</div></div>')
+    return ''.join(repairs)
