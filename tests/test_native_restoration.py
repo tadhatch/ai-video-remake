@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 import pytest
 
 from app.comfy_video import graph
-from app.native_restore import canvas_box, composite, condition, plan_masks, render_clip
+from app.native_restore import canvas_box, composite, condition, expand_mask, plan_geometry, plan_masks, render_clip
 from app.resource_summary import summarize
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,19 +73,21 @@ def test_resource_summary_distinguishes_peak_types():
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg tools required')
-@pytest.mark.parametrize('case', ('empty', 'intermittent'))
+@pytest.mark.parametrize('case', ('empty', 'intermittent', 'regional'))
 def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
     from app import native_video
     module = runpy.run_path(str(ROOT/'scripts/native-restoration-acceptance.py'))
     project = tmp_path/'pvrs'
     module['prepare'](project/'fixtures')
-    fixture = project/'fixtures'/'phase6c'/case
+    fixture_case = 'intermittent' if case == 'regional' else case
+    fixture = project/'fixtures'/'phase6c'/fixture_case
     model_names = {key: {'filename': key} for key in ('diffusion_models', 'text_encoders', 'vae')}
     monkeypatch.setattr(native_video, 'components', lambda *_: ('fake', model_names))
     monkeypatch.setattr(native_video, 'collect', lambda _: {})
     monkeypatch.setattr(native_video, 'limit_reason', lambda *_: None)
     monkeypatch.setattr(native_video, 'observe', lambda *_: None)
     calls = []
+    lost_once = case == 'regional'
 
     class Client:
         provider = 'comfyui'
@@ -117,6 +119,11 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
             return 'prompt-id'
 
         def completed(self, _):
+            nonlocal lost_once
+            if lost_once:
+                lost_once = False
+                import httpx
+                raise httpx.ReadTimeout('mock lost poll after acknowledgement')
             return {'outputs': {'save': {'images': [{}] * 5}}}
 
         def outputs(self, _, count):
@@ -135,6 +142,17 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
                            fps='12', width=256, height=144, start=0, length=5, prompt='restore',
                            comfy_revision='test')
     endpoint = 'http://127.0.0.1:1'
+    if case == 'regional':
+        import httpx
+        args.strategy, args.context_padding, args.conditioning_mask_expansion = 'regional', 32, 8
+        args.dry_run = True
+        plan = json.loads(native_video.run(args, ROOT/'config', project, endpoint, 'cuda'))
+        assert plan['geometry']['expansion_radius'] == 8
+        assert len({tuple(row['crop']) for row in plan['frame_mapping']}) == 1
+        assert not (project/'native-video').exists()
+        args.dry_run = False
+        with pytest.raises(httpx.ReadTimeout):
+            native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
     job = native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
     assert json.loads((job/'job.json').read_text())['outside_mask_verified']
     assert native_video.run(args, ROOT/'config', project, endpoint, 'cuda') == job
@@ -142,6 +160,28 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
     indices = range(5) if case == 'empty' else (1, 3)
     assert all((job/'source'/f'{i:03d}.png').read_bytes() == (job/'generated'/f'{i:03d}.png').read_bytes()
                for i in indices)
+    if case == 'regional':
+        from app.regional_review import compare, derive
+        for method in ('poisson', 'boundary-color'):
+            variant = derive(job, method)
+            assert json.loads((variant/'variant.json').read_text())['outside_mask_verified']
+            for i in (1, 3):
+                filename = f'{i:03d}.png'
+                assert (variant/'frames'/filename).read_bytes() == (job/'source'/filename).read_bytes()
+            assert derive(job, method) == variant
+        assert compare([job], job/'regional-review', fixture/'truth').is_file()
+        assert len(calls) == 1
+        args.conditioning_mask_expansion = 0
+        with pytest.raises(ValueError, match='different inputs'):
+            native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
+        args.conditioning_mask_expansion = 8
+        removed = (job/'generated/000.png').read_bytes()
+        (job/'generated/000.png').unlink()
+        with pytest.raises(ValueError, match='output hash changed'):
+            native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
+        assert json.loads((job/'job.json').read_text())['status'] == 'corrupt'
+        (job/'generated/000.png').write_bytes(removed)
+        return
     # Exercise the offline evaluator with a synthetic comparison arm and no real inference.
     baseline = project/'baseline'
     baseline.mkdir()
@@ -155,3 +195,35 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
                                                 'hashes': hashes, 'repair_seconds': []})
     module['evaluate'](project, case, baseline)
     assert (job/'acceptance'/'report.html').is_file()
+
+
+def test_regional_union_edges_disjoint_and_empty():
+    from PIL import ImageChops
+    size = (320, 192)
+    first, second, empty = (Image.new('L', size) for _ in range(3))
+    first.putpixel((0, 0), 255)
+    ImageDraw.Draw(second).rectangle((61, 52, 72, 65), fill=255)
+    second.putpixel((110, 22), 255)
+    assert expand_mask(first, 0).tobytes() == first.tobytes()
+    enlarged = expand_mask(first, 8)
+    assert enlarged.getbbox() == (0, 0, 9, 9)
+    assert not ImageChops.subtract(first, enlarged).getbbox()
+    assert not expand_mask(empty, 8).getbbox()
+    plan = plan_geometry([first, empty, second], size, (256, 144), 'regional', 32, 8)
+    assert plan['authoritative_union'] == (0, 0, 111, 66)
+    assert plan['crop'] == (0, 0, 151, 106)
+    assert plan['frames'][1]['model_mask_pixels'] == 0
+    assert plan_geometry([empty], size, (256, 144), 'regional')['effective_strategy'] == 'full-frame'
+
+
+def test_inverse_regional_letterbox_uses_source_coordinates():
+    source = Image.new('RGB', (70, 60), 'purple')
+    mask = Image.new('L', source.size)
+    ImageDraw.Draw(mask).rectangle((40, 22, 43, 24), fill=255)
+    crop = (35, 18, 55, 25)
+    box = canvas_box((20, 7), (32, 32))
+    generated = Image.new('RGB', (32, 32), 'blue')
+    generated.paste((10, 200, 20), box)
+    result = composite(source, mask, generated, box, crop)
+    assert result.getpixel((40, 23)) == (10, 200, 20)
+    assert result.getpixel((39, 23)) == source.getpixel((39, 23))

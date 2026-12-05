@@ -355,3 +355,106 @@ It links synchronized playback and magnified source, reference, native
 and Juggernaut crops. The adjacent JSON records masked error, edge and
 boundary metrics, temporal change, and available timing and resource
 evidence. Use the playback and crops to assess geometry and seams.
+
+## Phase 6D regional acceptance
+
+Run on Rasputin after review, using the existing dedicated image and
+working Windows telemetry. The regional changes run in the client.
+They use stock ComfyUI nodes and need no image rebuild.
+
+```bash
+cd /home/tad/ai-video-remake
+git pull --ff-only origin main
+.venv/bin/python scripts/check-local-deps.py
+curl -fsS http://127.0.0.1:18188/system_stats | python3 -m json.tool
+curl -fsS http://127.0.0.1:18188/object_info/WanVaceToVideo | python3 -m json.tool
+curl -fsS http://127.0.0.1:18188/queue | python3 -m json.tool
+curl -fsS http://127.0.0.1:18189/resources | python3 -m json.tool
+PYTHONPATH=. .venv/bin/python scripts/native-restoration-acceptance.py prepare
+```
+
+Confirm the queue is empty and the Windows telemetry timestamp is fresh.
+Define the following helper in the same Ubuntu shell. Choose one fixture
+at a time. Start with the empty dry run, then plan stationary. Keep all
+job parameters constant across comparisons.
+
+```bash
+run_variant() {
+  local case=$1 label=$2 strategy=$3 dilation=$4
+  shift 4
+  local fixture="projects/pvrs/fixtures/phase6c/$case"
+  local prompt='Repair the damaged area of the sailboat and lake scene. Preserve the original sailboat geometry, shoreline, horizon, colors and motion.'
+  COMFY_URL=http://127.0.0.1:18188 .venv/bin/python -m app.cli --profile pc-video \
+    video-native pvrs "phase6d-$case-$label" \
+    --source "$fixture/source.mp4" --mask-manifest "$fixture/masks.json" \
+    --models /home/tad/ai-video-data/models \
+    --comfy-revision fbed745c8d7d62573b099cd61fe51cb64b9b807e \
+    --cuda-telemetry http://127.0.0.1:18189 \
+    --cuda-min-available-mib 4096 --cuda-max-paging-mib 2048 \
+    --start 0 --length 5 --width 256 --height 144 --fps 12 --seed 42 --steps 20 \
+    --prompt "$prompt" --strategy "$strategy" --context-padding 32 \
+    --conditioning-mask-expansion "$dilation" "$@"
+}
+
+run_variant empty C regional 8 --dry-run
+case=stationary
+run_variant "$case" baseline full-frame 0 --dry-run
+run_variant "$case" A regional 0 --dry-run
+run_variant "$case" B full-frame 8 --dry-run
+run_variant "$case" C regional 8 --dry-run
+```
+
+The default strategy is full-frame, with zero mask expansion and optional
+postprocessing disabled. The example 32 px context and 8 px dilation are
+experimental. Context grows the fixed clip crop. Dilation grows only
+the spatial conditioning mask. The planner falls back to full-frame when
+the padded crop covers the source or all masks are empty. The dry run
+uses source metadata and masks only and makes no backend requests.
+
+After checking the plans, reuse a matching completed Phase 6C baseline.
+The comparison tool checks the source, checkpoints, prompt, seed, canvas,
+step count, timestamps, and authoritative mask identities. The native
+graph uses the same fixed sampler, scheduler, CFG and denoise settings.
+Only run the baseline if the old job is absent or incompatible. Run each
+new variant separately and review its receipt and resource samples before
+continuing. An interrupted job with a known prompt ID is reconciled by
+rerunning the same command. An uncertain submission with no ID needs
+manual queue or history review before starting another job.
+
+```bash
+jobs="projects/pvrs/native-video"
+baseline="$jobs/phase6c-$case"
+# Only if the existing baseline cannot be reused:
+# run_variant "$case" baseline full-frame 0
+# baseline="$jobs/phase6d-$case-baseline"
+
+run_variant "$case" A regional 0
+run_variant "$case" B full-frame 8
+run_variant "$case" C regional 8
+```
+
+Use the same procedure for moving and intermittent after stationary
+review. The empty case requires no inference. Produce both offline
+variants and compare the raw restorations and any derived variants:
+
+```bash
+for job in "$baseline" "$jobs/phase6d-$case-A" "$jobs/phase6d-$case-B" "$jobs/phase6d-$case-C"; do
+  .venv/bin/python -m app.regional_review derive "$job" || break
+done
+.venv/bin/python -m app.regional_review compare "$jobs/phase6d-$case-review" \
+  "$baseline" "$jobs/phase6d-$case-A" "$jobs/phase6d-$case-B" "$jobs/phase6d-$case-C" \
+  --truth "projects/pvrs/fixtures/phase6c/$case/truth"
+```
+
+The offline color pass uses robust Lab differences from original valid
+pixels in the disposable generated margin and falls back when that margin
+is insufficient or inconsistent. An optional `--foreground` directory of
+matching binary annotations enables separate foreground and background
+MAE. Visual judgments about object geometry should use the comparison
+panels. The current fixtures do not carry foreground annotations.
+
+On the registered `Ubuntu-24.04` distro, open
+`\\wsl.localhost\Ubuntu-24.04\home\tad\ai-video-remake\projects\pvrs\native-video\phase6d-stationary-review\report.html`
+in Windows Explorer. Each job's unprocessed restoration and side-by-side
+video remain in its original directory. Derived playback and lossless
+artifacts live under `regional-variants/<method>/`.

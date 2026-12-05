@@ -211,6 +211,8 @@ def complete_masked(job, state, length):
         *sorted((job/'model-generated').glob('*.png')),
         *(job/name for name in ('source.mp4', 'generated.mp4', 'restored-lossless.mp4',
                                 'comparison.mp4', 'report.html'))]}
+    if (job/'geometry.json').exists():
+        state['outputs']['geometry.json'] = digest(job/'geometry.json')
     state.update(status='completed', outside_mask_verified=True)
 
 
@@ -218,14 +220,21 @@ def run(args, config, project, endpoint, device='mps'):
     endpoint = loopback(endpoint)
     cuda = None
     masked = getattr(args, 'mask_manifest', None)
-    if device == 'cuda':
+    strategy = getattr(args, 'strategy', 'full-frame')
+    padding = getattr(args, 'context_padding', 32)
+    expansion = getattr(args, 'conditioning_mask_expansion', 0)
+    planning = getattr(args, 'dry_run', False)
+    regional_options = strategy != 'full-frame' or expansion != 0
+    if not masked and (regional_options or planning or padding != 32):
+        raise ValueError('Regional planning and expansion require a mask manifest')
+    if not planning and device == 'cuda':
         available, paging = args.cuda_min_available_mib, args.cuda_max_paging_mib
         if not args.cuda_telemetry or not available or available < 256 or not paging or paging < 1:
             raise ValueError('CUDA requires a loopback telemetry endpoint and capacity-based memory and paging limits')
         cuda = {'url': loopback(args.cuda_telemetry),
                   'limits': {'min_available_bytes': available*2**20, 'max_paging_growth_bytes': paging*2**20,
                              'min_free_bytes': STOP['minimum_free_bytes'], 'max_temperature_c': 83}}
-    elif device != 'mps' or not args.backend_pid or args.backend_pid < 1:
+    elif not planning and (device != 'mps' or not args.backend_pid or args.backend_pid < 1):
         raise ValueError('The Mac MPS profile requires its local backend PID')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,48}', args.name):
         raise ValueError('Invalid native-video job name')
@@ -247,7 +256,7 @@ def run(args, config, project, endpoint, device='mps'):
     time_base = Fraction(stream['time_base'])
     inventory = list(frame_inventory(source, stream))
     mapping = select_frames(inventory, args.start, args.length, time_base, fps)
-    masks = None
+    masks = geometry = None
     if masked:
         if (metadata['extraction_layout']['pixel_format'] != 'rgb24' or rotation(stream)
                 or stream.get('sample_aspect_ratio') not in (None, 'N/A', '1:1')):
@@ -263,7 +272,17 @@ def run(args, config, project, endpoint, device='mps'):
             frame['source_duration'] = str(hold*time_base)
             frame['canvas_box'] = native_restore.canvas_box(frame['source_dimensions'], dimensions)
         masks = native_restore.plan_masks(masked, mapping, metadata['sha256'])
+        geometry = native_restore.plan_geometry([mask for mask, _ in masks], mapping[0]['source_dimensions'],
+                                                dimensions, strategy, padding, expansion)
+        if regional_options:
+            for frame in mapping:
+                frame.update(crop=geometry['crop'], canvas_box=geometry['canvas_box'])
     skip = masks is not None and not any(mask.getbbox() for mask, _ in masks)
+    if planning:
+        check_stamp(source, stamp)
+        return json.dumps({'source_sha256': metadata['sha256'], 'frame_mapping': mapping,
+                           'authoritative_masks': [item for _, item in masks],
+                           'inference_skipped': skip, 'geometry': geometry}, indent=2)
     volumes = (project, Path(tempfile.gettempdir()))
     if not skip:
         models = args.models.resolve(strict=True)
@@ -284,6 +303,8 @@ def run(args, config, project, endpoint, device='mps'):
         spec.update(mode='masked-restoration', authoritative_masks=[item for _, item in masks],
                     transform='source-resolution final composite; uniform Lanczos RGB and nearest binary mask '
                               'letterbox; source-relative playback PTS with absolute source PTS in frame mapping')
+        if regional_options:
+            spec['regional_geometry'] = json.loads(json.dumps(geometry))
     if cuda:
         spec['cuda_telemetry'] = cuda
     if receipt.exists():
@@ -291,7 +312,7 @@ def run(args, config, project, endpoint, device='mps'):
         if state['spec'] != spec:
             raise ValueError('Choose a new job name for different inputs')
         if state['status'] == 'completed':
-            if any(digest(job/name) != value for name, value in state['outputs'].items()):
+            if any(not (job/name).is_file() or digest(job/name) != value for name, value in state['outputs'].items()):
                 state['status'] = 'corrupt'
                 write(receipt, state)
                 raise ValueError('Published native-video output hash changed')
@@ -310,7 +331,8 @@ def run(args, config, project, endpoint, device='mps'):
         write(receipt, state)
 
     if skip:
-        native_restore.prepare(job, source, stream, mapping, masks, dimensions)
+        write(job/'geometry.json', geometry)
+        native_restore.prepare(job, source, stream, mapping, masks, dimensions, geometry)
         with tempfile.TemporaryDirectory(dir=job) as scratch:
             staging = Path(scratch)
             frames = native_restore.publish_frames(job, staging, mapping, masks)
@@ -348,7 +370,8 @@ def run(args, config, project, endpoint, device='mps'):
             state['runtime'] = stats
             prepared = job/'source'
             if masks is not None:
-                native_restore.prepare(job, source, stream, mapping, masks, dimensions)
+                write(job/'geometry.json', geometry)
+                native_restore.prepare(job, source, stream, mapping, masks, dimensions, geometry)
                 prepared = job/'model-source'
                 paths = sorted(prepared.glob('*.png'))
                 conditioning = [client.upload(path) for path in sorted((job/'conditioning-masks').glob('*.png'))]
