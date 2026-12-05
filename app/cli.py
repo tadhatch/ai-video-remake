@@ -96,6 +96,8 @@ def main(argv=None):
                 raise ValueError('Unsupported native-video inference provider')
             from .comfy_video import ComfyVideo
             ComfyVideo.capabilities.require('video_to_video', 'asynchronous', 'cancellation', 'recovery')
+            if args['mask_manifest'] is not None:
+                ComfyVideo.capabilities.require('mask_conditioning')
             endpoint = os.getenv('COMFY_URL') or selected['comfy_url']
             result = run(argparse.Namespace(**args), directory, resolve_project(projects_directory(), args['project']),
                          endpoint, profiles[profile_name]['device'])

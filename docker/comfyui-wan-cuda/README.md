@@ -288,3 +288,70 @@ before provisioning, upload, or submission. It would need account and region
 provenance, auditable cost limits, retention and cleanup controls and external
 credential handling. Local processing makes no cloud calls and does not require
 cloud credentials or connectivity once dependencies and weights are installed.
+
+## Phase 6C masked acceptance
+
+Run these commands on Rasputin only after review and after the dedicated
+backend and Windows observer have passed the existing readiness checks.
+Prepare the exact four five-frame controls. This preparation is CPU-only.
+
+```bash
+cd /home/tad/ai-video-remake
+.venv/bin/python scripts/check-local-deps.py
+PYTHONPATH=. .venv/bin/python scripts/native-restoration-acceptance.py prepare
+```
+
+Start with `case=empty` to verify the no-inference path, then run
+`case=stationary` before attempting `moving` and `intermittent`.
+Run the following block separately for each case. Review the receipt and
+lossless output after each run. Keep the current resource limits.
+
+```bash
+case=empty
+fixture="projects/pvrs/fixtures/phase6c/$case"
+prompt='Repair the damaged area of the sailboat and lake scene. Preserve the original sailboat geometry, shoreline, horizon, colors and motion.'
+COMFY_URL=http://127.0.0.1:18188 .venv/bin/python -m app.cli --profile pc-video \
+  video-native pvrs "phase6c-$case" \
+  --source "$fixture/source.mp4" --mask-manifest "$fixture/masks.json" \
+  --models /home/tad/ai-video-data/models \
+  --comfy-revision fbed745c8d7d62573b099cd61fe51cb64b9b807e \
+  --cuda-telemetry http://127.0.0.1:18189 \
+  --cuda-min-available-mib 4096 --cuda-max-paging-mib 2048 \
+  --start 0 --length 5 --width 256 --height 144 --fps 12 --seed 42 --steps 20 \
+  --prompt "$prompt"
+```
+
+Use the existing Juggernaut XL checkpoint on a workstation that already
+has it. The fixture generator can run independently, but the baseline
+export must have the same source SHA-256 as the native run. If encoders
+differ across machines, copy the tiny synthetic fixture directory
+manually. Use the endpoint for that workstation's existing SDXL
+ComfyUI session. Run these commands after the native job or on the other
+workstation. Select `mac-dev` instead of `pc-video` on the Mac.
+
+```bash
+.venv/bin/python -m app.cli video-init pvrs "phase6c-$case" --source "$fixture/source.mp4"
+.venv/bin/python -m app.cli video-extract pvrs "phase6c-$case" --all
+.venv/bin/python -m app.cli video-analyze pvrs "phase6c-$case" --all --masks "$fixture/masks"
+COMFY_URL=http://127.0.0.1:8188 .venv/bin/python -m app.cli --profile pc-video \
+  --model sdxl-photo-inpaint video-repair pvrs "phase6c-$case" --all \
+  --prompt "$prompt" --seed 42 --steps 20
+baseline="projects/pvrs/benchmarks/phase6c-$case-juggernaut"
+PYTHONPATH=. .venv/bin/python scripts/native-restoration-acceptance.py export-baseline \
+  --case "$case" --baseline "$baseline"
+```
+
+When using two workstations, bring the verified baseline export to the
+native job's workstation for evaluation. Keep both runs in the project
+tree with the reference fixture. Generate the comparison locally:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/native-restoration-acceptance.py evaluate \
+  --case "$case" --baseline "$baseline"
+```
+
+Open `projects/pvrs/native-video/phase6c-<case>/acceptance/report.html`.
+It links synchronized playback and magnified source, reference, native
+and Juggernaut crops. The adjacent JSON records masked error, edge and
+boundary metrics, temporal change, and available timing and resource
+evidence. Use the playback and crops to assess geometry and seams.

@@ -14,6 +14,7 @@ def register(commands):
     parser.add_argument('--cuda-max-paging-mib', type=int)
     parser.add_argument('--comfy-revision', required=True)
     parser.add_argument('--prompt', required=True)
+    parser.add_argument('--mask-manifest', type=Path, help='Opt in to source-resolution masked restoration')
     parser.add_argument('--start', type=int, default=0)
     parser.add_argument('--length', type=int, default=5)
     parser.add_argument('--width', type=int, default=256)

@@ -40,7 +40,7 @@ class ComfyVideo(ComfyClient):
         return images
 
 
-def graph(names, paths, width, height, seed, prompt, steps):
+def graph(names, paths, width, height, seed, prompt, steps, masks=None):
     if len(paths) < 5 or len(paths) % 4 != 1 or min(width, height) < 16 or width % 16 or height % 16:
         raise ValueError('Wan requires 16-pixel dimension multiples and 4n+1 frames')
     nodes = {}
@@ -58,8 +58,17 @@ def graph(names, paths, width, height, seed, prompt, steps):
     batch = frames[0]
     for index, frame in enumerate(frames[1:], 1):
         batch = add(f'batch-{index}', 'ImageBatch', image1=batch, image2=frame)
+    conditioning = {}
+    if masks is not None:
+        if len(masks) != len(paths):
+            raise ValueError('Wan needs one conditioning mask per frame')
+        mask_batch = add('mask-frame-0', 'LoadImage', image=masks[0])
+        for index, path in enumerate(masks[1:], 1):
+            frame = add(f'mask-frame-{index}', 'LoadImage', image=path)
+            mask_batch = add(f'mask-batch-{index}', 'ImageBatch', image1=mask_batch, image2=frame)
+        conditioning['control_masks'] = add('control-masks', 'ImageToMask', image=mask_batch, channel='red')
     add('condition', 'WanVaceToVideo', width=width, height=height, length=len(paths), batch_size=1,
-        strength=1., positive=positive, negative=negative, vae=vae, control_video=batch)
+        strength=1., positive=positive, negative=negative, vae=vae, control_video=batch, **conditioning)
     latents = add('sample', 'KSampler', model=model, positive=['condition', 0], negative=['condition', 1],
                   latent_image=['condition', 2], seed=seed, steps=steps, cfg=5.,
                   sampler_name='euler', scheduler='simple', denoise=1.)
@@ -90,8 +99,14 @@ def validate_graph(graph_data, schemas):
 def node_times(event_path, prompt_id):
     if not event_path.exists():
         return {}
-    nodes = [entry for entry in map(json.loads, event_path.read_text().splitlines())
-             if entry['type'] == 'executing' and entry['data'].get('prompt_id') == prompt_id]
+    events = []
+    for line in event_path.read_text().splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            continue  # The observer may still be writing its last line.
+    nodes = [entry for entry in events if entry['type'] == 'executing'
+             and entry['data'].get('prompt_id') == prompt_id]
     return {a['data']['node']: round(b['epoch']-a['epoch'], 4)
             for a, b in zip(nodes, nodes[1:]) if a['data']['node'] is not None}
 
@@ -101,6 +116,7 @@ def observe(endpoint, client_id, job):
     try:
         import aiohttp
     except ImportError:
+        (job/'observer-error.txt').write_text('aiohttp is missing from the client environment')
         return None
     received = threading.Event()
 
@@ -127,4 +143,9 @@ def observe(endpoint, client_id, job):
 
     threading.Thread(target=collect, daemon=True).start()
     received.wait(timeout=3)
-    return client_id if received.is_set() else None
+    if received.is_set():
+        return client_id
+    error = job/'observer-error.txt'
+    if not error.exists():
+        error.write_text('The ComfyUI WebSocket did not acknowledge the client within three seconds')
+    return None

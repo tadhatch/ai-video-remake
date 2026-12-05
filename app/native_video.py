@@ -17,7 +17,10 @@ from PIL import Image
 from .comfy import BackendExecutionError, execution_seconds
 from .comfy_video import ComfyVideo, graph, node_times, observe, validate_graph
 from .cuda_video import collect, limit_reason, loopback
+from . import native_restore
+from .resource_summary import publish_summary
 from .video_manifest import atomic_bytes
+from .assembly_media import rotation
 from .video_media import check_stamp, digest, frame_inventory, probe_video
 
 STOP = {'critical_samples': 3, 'sample_seconds': 2, 'swap_growth_bytes': 2**31, 'minimum_free_bytes': 5*2**30}
@@ -104,12 +107,17 @@ def video(directory, output, fps):
 def report(job, length):
     panels = ''.join(f'<tr><td>{i}</td><td><img src="source/{i:03d}.png"></td>'
                      f'<td><img src="generated/{i:03d}.png"></td></tr>' for i in range(length))
+    links = ''
+    for filename, label in [('resources.json', 'Resource samples'), ('resource-summary.json', 'Resource summary'),
+                            ('restored-lossless.mp4', 'Lossless restoration')]:
+        if (job/filename).exists():
+            links += f' · <a href="{filename}">{label}</a>'
     html = f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Wan VACE smoke test</title>
 <style>body{{font:16px system-ui;max-width:900px;margin:2em auto}}video{{width:45%}}img{{width:256px}}</style>
 <h1>Wan VACE smoke test</h1><h2>Source and generated</h2>
 <video id="a" controls src="source.mp4"></video> <video id="b" controls muted src="generated.mp4"></video>
 <p><a href="comparison.mp4">Side-by-side video</a> · <a href="job.json">Settings and provenance</a>
- · <a href="resources.json">Resource usage</a></p>
+{links}</p>
 <table>{panels}</table>
 <script>
 for(const [a,b] of [[document.querySelector('#a'),document.querySelector('#b')],
@@ -139,7 +147,9 @@ def watch(client, prompt_id, timeout, pid, job, samples, cuda=None):
         except (ValueError, httpx.HTTPError) as error:
             row = {'epoch': time.time(), 'telemetry_error': str(error)}
         samples.append(row)
-        write(job/'resources.json', {'thresholds': cuda['limits'] if cuda else STOP, 'samples': samples})
+        resources = job/'resources.json'
+        write(resources, {'thresholds': cuda['limits'] if cuda else STOP, 'samples': samples})
+        publish_summary(resources)
         if cuda:
             reason = limit_reason(row, samples[0], cuda['limits'])
         else:
@@ -172,9 +182,42 @@ def submit_once(client, workflow, state, persist, client_id=None):
     persist()
 
 
+def staged_hashes(job):
+    return {str(path.relative_to(job)): digest(path)
+            for directory in ('source', 'model-source', 'authoritative-masks', 'conditioning-masks')
+            for path in sorted((job/directory).glob('*.png'))}
+
+
+def publish_masked_media(job, staging, frames, mapping, time_base):
+    native_restore.render_clip(job/'source', staging/'source.mp4', mapping, time_base)
+    native_restore.render_clip(frames, staging/'generated.mp4', mapping, time_base)
+    native_restore.render_clip(frames, staging/'restored-lossless.mp4', mapping, time_base, lossless=True)
+    panels = staging/'panels'
+    panels.mkdir()
+    for frame in sorted(frames.glob('*.png')):
+        with Image.open(job/'source'/frame.name) as source, Image.open(frame) as restored:
+            pair = Image.new('RGB', (source.width*2, source.height))
+            pair.paste(source, (0, 0))
+            pair.paste(restored, (source.width, 0))
+            pair.save(panels/frame.name)
+    native_restore.render_clip(panels, staging/'comparison.mp4', mapping, time_base)
+    shutil.rmtree(panels)
+
+
+def complete_masked(job, state, length):
+    report(job, length)
+    state['outputs'] = {str(path.relative_to(job)): digest(path) for path in [
+        *[job/key for key in staged_hashes(job)], *sorted((job/'generated').glob('*.png')),
+        *sorted((job/'model-generated').glob('*.png')),
+        *(job/name for name in ('source.mp4', 'generated.mp4', 'restored-lossless.mp4',
+                                'comparison.mp4', 'report.html'))]}
+    state.update(status='completed', outside_mask_verified=True)
+
+
 def run(args, config, project, endpoint, device='mps'):
     endpoint = loopback(endpoint)
     cuda = None
+    masked = getattr(args, 'mask_manifest', None)
     if device == 'cuda':
         available, paging = args.cuda_min_available_mib, args.cuda_max_paging_mib
         if not args.cuda_telemetry or not available or available < 256 or not paging or paging < 1:
@@ -195,25 +238,52 @@ def run(args, config, project, endpoint, device='mps'):
     receipt = job/'job.json'
     source = args.source.resolve(strict=True)
     fps = Fraction(args.fps)
-    models = args.models.resolve(strict=True)
-    volumes = (models, project, Path(tempfile.gettempdir()))
-    if device == 'mps':
-        volumes += (Path('/private/var/vm'),)
-    space = storage(volumes,
-                    minimum=STOP['minimum_free_bytes'])
-    model, names = components(config/'native-video.yaml', models)
     dimensions = (args.width, args.height)
-    graph(names, ['pending']*args.length, *dimensions, args.seed, args.prompt, args.steps)
+    missing = [name for name in ('ffmpeg', 'ffprobe') if not shutil.which(name)]
+    if missing:
+        raise ValueError('Install FFmpeg and FFprobe, then run python scripts/check-local-deps.py')
     metadata, stamp = probe_video(source)
     stream = metadata['video']
-    mapping = select_frames(frame_inventory(source, stream), args.start, args.length,
-                            Fraction(stream['time_base']), fps)
+    time_base = Fraction(stream['time_base'])
+    inventory = list(frame_inventory(source, stream))
+    mapping = select_frames(inventory, args.start, args.length, time_base, fps)
+    masks = None
+    if masked:
+        if (metadata['extraction_layout']['pixel_format'] != 'rgb24' or rotation(stream)
+                or stream.get('sample_aspect_ratio') not in (None, 'N/A', '1:1')):
+            raise ValueError('Native masked restoration requires unrotated square-pixel 8-bit video without alpha')
+        if len({tuple(row['source_dimensions']) for row in mapping}) != 1:
+            raise ValueError('Native masked restoration requires fixed source dimensions')
+        for frame in mapping:
+            index = frame['index']
+            _, pts, _, duration, _ = inventory[index]
+            hold = inventory[index+1][1]-pts if index+1 < len(inventory) else duration
+            if not hold or hold < 0:
+                raise ValueError('Native masked restoration requires positive source frame durations')
+            frame['source_duration'] = str(hold*time_base)
+            frame['canvas_box'] = native_restore.canvas_box(frame['source_dimensions'], dimensions)
+        masks = native_restore.plan_masks(masked, mapping, metadata['sha256'])
+    skip = masks is not None and not any(mask.getbbox() for mask, _ in masks)
+    volumes = (project, Path(tempfile.gettempdir()))
+    if not skip:
+        models = args.models.resolve(strict=True)
+        volumes += (models,)
+    if device == 'mps':
+        volumes += (Path('/private/var/vm'),)
+    space = storage(volumes, minimum=STOP['minimum_free_bytes'])
+    model, names = (None, {}) if skip else components(config/'native-video.yaml', models)
+    if not skip:
+        graph(names, ['pending']*args.length, *dimensions, args.seed, args.prompt, args.steps)
     spec = {'source': str(source), 'source_sha256': metadata['sha256'], 'model': model,
             'components': names, 'dimensions': list(dimensions), 'seed': args.seed, 'prompt': args.prompt,
             'steps': args.steps, 'fps': str(fps), 'frame_mapping': json.loads(json.dumps(mapping)),
             'transform': 'disable autorotation, select by decoded index, aspect-fit Lanczos and center black pad '
                          'to square pixels, one frame per model slot, constant declared playback FPS, no temporal padding',
             'backend': endpoint, 'comfy_revision': args.comfy_revision}
+    if masks is not None:
+        spec.update(mode='masked-restoration', authoritative_masks=[item for _, item in masks],
+                    transform='source-resolution final composite; uniform Lanczos RGB and nearest binary mask '
+                              'letterbox; source-relative playback PTS with absolute source PTS in frame mapping')
     if cuda:
         spec['cuda_telemetry'] = cuda
     if receipt.exists():
@@ -239,6 +309,21 @@ def run(args, config, project, endpoint, device='mps'):
     def persist():
         write(receipt, state)
 
+    if skip:
+        native_restore.prepare(job, source, stream, mapping, masks, dimensions)
+        with tempfile.TemporaryDirectory(dir=job) as scratch:
+            staging = Path(scratch)
+            frames = native_restore.publish_frames(job, staging, mapping, masks)
+            publish_masked_media(job, staging, frames, mapping, time_base)
+            check_stamp(source, stamp)
+            for artifact in staging.iterdir():
+                artifact.rename(job/artifact.name)
+        state.update(inference_skipped='all authoritative masks empty', execution_seconds=None,
+                     node_timing={'status': 'unavailable', 'reason': 'inference skipped'})
+        complete_masked(job, state, args.length)
+        persist()
+        return job
+
     samples_path = job/'resources.json'
     samples = json.loads(samples_path.read_text())['samples'] if samples_path.exists() else []
     if cuda:
@@ -262,20 +347,33 @@ def run(args, config, project, endpoint, device='mps'):
                 raise ValueError(f'Native video requires a {device} ComfyUI backend')
             state['runtime'] = stats
             prepared = job/'source'
-            prepared.mkdir()
-            width, height = dimensions
-            filter_str = (f'select=between(n\\,{args.start}\\,{args.start+args.length-1}),'
-                          f'scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,'
-                          f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1')
-            command('ffmpeg', '-nostdin', '-v', 'error', '-noautorotate', '-i', str(source),
-                    '-map', f"0:{stream['index']}", '-vf', filter_str, '-fps_mode', 'passthrough',
-                    '-start_number', '0', str(prepared/'%03d.png'))
-            paths = sorted(prepared.glob('*.png'))
-            state['source_frame_hashes'] = validate_frames(paths, dimensions, args.length)
-            video(prepared, job/'source.mp4', fps)
-            check_stamp(source, stamp)
-            workflow = graph(names, [client.upload(path) for path in paths], *dimensions,
-                             args.seed, args.prompt, args.steps)
+            if masks is not None:
+                native_restore.prepare(job, source, stream, mapping, masks, dimensions)
+                prepared = job/'model-source'
+                paths = sorted(prepared.glob('*.png'))
+                conditioning = [client.upload(path) for path in sorted((job/'conditioning-masks').glob('*.png'))]
+                state['conditioning_mask_hashes'] = validate_frames(
+                    sorted((job/'conditioning-masks').glob('*.png')), dimensions, args.length)
+                state['source_frame_hashes'] = [digest(job/'source'/f'{i:03d}.png') for i in range(args.length)]
+                workflow = graph(names, [client.upload(path) for path in paths], *dimensions,
+                                 args.seed, args.prompt, args.steps, masks=conditioning)
+                state['staged_frame_hashes'] = staged_hashes(job)
+                check_stamp(source, stamp)
+            else:
+                prepared.mkdir()
+                width, height = dimensions
+                filter_str = (f'select=between(n\\,{args.start}\\,{args.start+args.length-1}),'
+                              f'scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,'
+                              f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1')
+                command('ffmpeg', '-nostdin', '-v', 'error', '-noautorotate', '-i', str(source),
+                        '-map', f"0:{stream['index']}", '-vf', filter_str, '-fps_mode', 'passthrough',
+                        '-start_number', '0', str(prepared/'%03d.png'))
+                paths = sorted(prepared.glob('*.png'))
+                state['source_frame_hashes'] = validate_frames(paths, dimensions, args.length)
+                video(prepared, job/'source.mp4', fps)
+                check_stamp(source, stamp)
+                workflow = graph(names, [client.upload(path) for path in paths], *dimensions,
+                                 args.seed, args.prompt, args.steps)
             schemas = client.validate(workflow)
             write(job/'workflow.json', workflow)
             write(job/'schemas.json', schemas)
@@ -306,34 +404,48 @@ def run(args, config, project, endpoint, device='mps'):
         state['execution_seconds'] = execution_seconds(history)
         write(job/'history.json', history)
         state['node_wall_seconds'] = node_times(job/'events.jsonl', state['prompt_id'])
+        state['node_timing'] = ({'status': 'observed', 'basis': 'client WebSocket node boundaries'}
+                                if state['node_wall_seconds'] else
+                                {'status': 'unavailable', 'reason': (job/'observer-error.txt').read_text()
+                                 if (job/'observer-error.txt').exists()
+                                 else 'no usable prompt-correlated WebSocket events'})
         try:
+            if masks is not None and state['staged_frame_hashes'] != staged_hashes(job):
+                raise ValueError('Staged restoration inputs changed')
             images = client.outputs(history, args.length)
             with tempfile.TemporaryDirectory(dir=job) as scratch:
                 staging = Path(scratch)
-                frames = staging/'generated'
+                frames = staging/('model-generated' if masks is not None else 'generated')
                 frames.mkdir()
                 for index, item in enumerate(images):
                     (frames/f'{index:03d}.png').write_bytes(client.download(item))
                 state['output_frame_hashes'] = validate_frames(sorted(frames.glob('*.png')), dimensions, args.length)
-                video(frames, staging/'generated.mp4', fps)
-                command('ffmpeg', '-nostdin', '-v', 'error', '-i', str(job/'source.mp4'), '-i',
-                        str(staging/'generated.mp4'), '-filter_complex', 'hstack', '-c:v', 'libx264',
-                        '-pix_fmt', 'yuv420p', str(staging/'comparison.mp4'))
-                for name in ('generated.mp4', 'comparison.mp4'):
-                    info, _ = probe_video(staging/name)
-                    count = sum(1 for _ in frame_inventory(staging/name, info['video']))
-                    expected_size = (dimensions[0]*(2 if name == 'comparison.mp4' else 1), dimensions[1])
-                    if count != args.length or tuple(info['video'][d] for d in ('width', 'height')) != expected_size:
-                        raise ValueError('Encoded video failed count or dimensions verification')
+                if masks is not None:
+                    frames = native_restore.publish_frames(job, staging, mapping, masks, frames)
+                    publish_masked_media(job, staging, frames, mapping, time_base)
+                else:
+                    video(frames, staging/'generated.mp4', fps)
+                    command('ffmpeg', '-nostdin', '-v', 'error', '-i', str(job/'source.mp4'), '-i',
+                            str(staging/'generated.mp4'), '-filter_complex', 'hstack', '-c:v', 'libx264',
+                            '-pix_fmt', 'yuv420p', str(staging/'comparison.mp4'))
+                    for name in ('generated.mp4', 'comparison.mp4'):
+                        info, _ = probe_video(staging/name)
+                        count = sum(1 for _ in frame_inventory(staging/name, info['video']))
+                        expected_size = (dimensions[0]*(2 if name == 'comparison.mp4' else 1), dimensions[1])
+                        if count != args.length or tuple(info['video'][d] for d in ('width', 'height')) != expected_size:
+                            raise ValueError('Encoded video failed count or dimensions verification')
                 if digest(source) != spec['source_sha256']:
                     raise ValueError('Original source identity changed')
                 for artifact in staging.iterdir():
                     artifact.rename(job/artifact.name)
-            report(job, args.length)
-            state['outputs'] = {str(path.relative_to(job)): digest(path) for path in
-                                [*sorted((job/'generated').glob('*.png')), *sorted((job/'source').glob('*.png')),
-                                 job/'source.mp4', job/'generated.mp4', job/'comparison.mp4', job/'report.html']}
-            state['status'] = 'completed'
+            if masks is not None:
+                complete_masked(job, state, args.length)
+            else:
+                report(job, args.length)
+                state['outputs'] = {str(path.relative_to(job)): digest(path) for path in
+                                    [*sorted((job/'generated').glob('*.png')), *sorted((job/'source').glob('*.png')),
+                                     job/'source.mp4', job/'generated.mp4', job/'comparison.mp4', job/'report.html']}
+                state['status'] = 'completed'
         except (httpx.HTTPError, subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
             state.update(status='corrupt', error=str(error))
             raise

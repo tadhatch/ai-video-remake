@@ -901,3 +901,64 @@ locally under `projects/pvrs/native-video/phase5b-watercolor/`.
 The independent [private CUDA deployment](docker/comfyui-wan-cuda/README.md)
 contains the Windows and WSL preflight commands, checkpoint transfer and
 verification, workstation-local loopback endpoints, matched smoke workload, and rollback.
+
+## Phase 6B closeout and masked native restoration
+
+Rasputin completed the creative Wan VACE 1.3B test on an RTX 2070 SUPER
+with 8 GiB VRAM, Ryzen 7 3800X and 64 GiB system RAM. Ubuntu WSL2 used
+native Docker Engine and the CUDA 12.6 PyTorch build. Five 256×144 frames
+at 12 FPS, 20 steps and seed 42 completed in 63.141 seconds. Sampling
+reported 5.16 iterations per second. The run recorded 33 resource samples
+and no resource interruption. Post-inference VRAM was 5469 MiB. That
+reading is distinct from peak device use. The creative result retained
+the scene composition and had visibly softer detail and sky artifacts.
+
+Pillow is a required package in `pyproject.toml`. In the client virtual
+environment, reinstall the editable app if Pillow is missing. Install
+FFmpeg and FFprobe together with `sudo apt-get install ffmpeg` on Ubuntu
+or `brew install ffmpeg` on macOS. Verify the fresh environment with:
+
+```bash
+.venv/bin/python -m pip install -e '.[dev,temporal]'
+.venv/bin/python scripts/check-local-deps.py
+ffmpeg -version
+ffprobe -version
+```
+
+Regenerate the standardized summary from saved samples without making
+inference requests:
+
+```bash
+.venv/bin/python -m app.resource_summary \
+  projects/pvrs/native-video/phase6b-watercolor/resources.json
+```
+
+The summary separates sampled device and process peaks from server
+allocator-reported peaks. Allocator maxima can include earlier work on
+the same backend process. Windows physical disk free space is separate
+from Linux mount availability. Missing measurements are recorded as
+JSON `null`. The client records stage boundaries when it receives
+prompt-correlated WebSocket node events. An empty timing map alone
+cannot establish why the Rasputin run lacked those events. The observer
+now records a reason for missing client `aiohttp`, handshake timeouts,
+and connection errors, and the receipt marks unusable timing as
+unavailable. Backend execution time remains independent of those events.
+
+Supply `--mask-manifest` to select masked restoration. The JSON records
+the source SHA-256 and one ordered row per selected frame. Each row
+contains `index`, `pts` in source seconds as an exact rational string,
+and a relative `mask` PNG path. Use opaque binary masks at the decoded
+source dimensions. White marks the approved repair. The pinned stock
+VACE node sends 0-valued areas to its inactive context branch and
+1-valued areas to its reactive branch. The workflow supplies every mask
+explicitly because the node fills omitted mask frames with ones. The
+model sees nearest-neighbor masks and Lanczos image letterboxes on the
+same canvas. Original source-resolution masks authorize the output
+composite. All-empty selections bypass ComfyUI entirely.
+
+The verified PNG and lossless MP4 outputs preserve exact unmasked
+decoded RGB pixels. Playback is clip-relative with exact source intervals
+and frame durations, and the receipt retains absolute source PTS.
+The preview MP4s are lossy. This phase supports fixed dimensions,
+unrotated square pixels and 8-bit opaque input. Output clips are silent.
+See the [Rasputin acceptance commands](docker/comfyui-wan-cuda/README.md#phase-6c-masked-acceptance).
