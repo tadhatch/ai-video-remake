@@ -1,0 +1,420 @@
+"""Run and review one approved Phase 6E native video benchmark stage at a time."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+from html import escape
+import json
+from pathlib import Path
+import runpy
+from statistics import mean
+from tempfile import mkdtemp
+from types import SimpleNamespace
+
+from app import native_video, regional_review, scaling_fixture
+from app.comfy_video import graph
+from app.config import ROOT, configuration_directory, load_settings
+from app.video_media import digest
+
+
+RESOLUTIONS = ((256, 144), (384, 224), (512, 288), (640, 368), (832, 480))
+WINDOWS = (5, 9, 17, 33, 65, 81)
+PROMPT = ('Repair the damaged area of the sailboat and lake scene. Preserve the original '
+          'sailboat geometry, shoreline, horizon, colors and motion.')
+REVISION = 'fbed745c8d7d62573b099cd61fe51cb64b9b807e'
+RES_STAGE = {f'r{width}': (width, height) for width, height in RESOLUTIONS}
+STAGES = (*RES_STAGE, 'regional', *(f't{length}' for length in WINDOWS))
+RECOVERABLE = {'queued', 'uncertain', 'submitting'}
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def saved(path, value):
+    if path.exists():
+        if read(path) != value:
+            raise ValueError(f'Existing benchmark identity changed: {path}')
+    else:
+        native_video.write(path, value)
+
+
+@contextmanager
+def lock(suite):
+    suite.mkdir(parents=True, exist_ok=True)
+    with (suite/'lock').open('a') as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError('Another Phase 6E command is active') from error
+        yield
+
+
+def stage_parameters(stage, resolution):
+    if stage in RES_STAGE:
+        if resolution:
+            raise ValueError('Resolution stages already specify their canvas')
+        return RES_STAGE[stage], 0, 5
+    if resolution not in RES_STAGE:
+        raise ValueError('Regional and temporal stages require --resolution r256 through r832')
+    length = 5 if stage == 'regional' else int(stage[1:])
+    return RES_STAGE[resolution], (scaling_fixture.COUNT-length)//2 if stage.startswith('t') else 0, length
+
+
+def plan(stage, resolution, project, config, endpoint, models):
+    dimensions, start, length = stage_parameters(stage, resolution)
+    temporal = stage.startswith('t')
+    fixture = project/'fixtures'/('phase6e-temporal' if temporal else 'phase6c/stationary')
+    manifest = fixture/'masks.json'
+    reference = {'frames': {str(file.relative_to(fixture)): digest(file)
+                            for file in sorted((fixture/'truth').glob('*.png'))}}
+    if temporal:
+        inventory = read(fixture/'inventory.json')
+        for name, sha in inventory['assets'].items():
+            if digest(fixture/name) != sha:
+                raise ValueError(f'Temporal fixture asset changed: {name}')
+        manifest = fixture/f'masks-{length}.json'
+        saved(manifest, {'source_sha256': inventory['source_sha256'],
+                         'frames': inventory['frames'][start:start+length]})
+        reference = {'frames': inventory['assets']}
+    model, components = native_video.components(config/'native-video.yaml')
+    regional = stage == 'regional'
+    args = SimpleNamespace(name=f'phase6e-{stage}', source=fixture/'source.mp4', mask_manifest=manifest,
+                           models=models, start=start, length=length, width=dimensions[0],
+                           height=dimensions[1], fps=12, seed=42, steps=20, timeout=7200, backend_pid=None,
+                           prompt=PROMPT, strategy='regional' if regional else 'full-frame',
+                           context_padding=32, conditioning_mask_expansion=8 if regional else 0,
+                           comfy_revision=REVISION, cuda_telemetry='http://127.0.0.1:18189',
+                           cuda_min_available_mib=4096, cuda_max_paging_mib=2048, dry_run=True)
+    graph(components, ['pending']*length, *dimensions, 42, PROMPT, 20, ['pending']*length)
+    dry = json.loads(native_video.run(args, config, project, endpoint, 'cuda'))
+    if dry['inference_skipped']:
+        raise ValueError('Benchmark stage must contain repair masks')
+    if not temporal and len(reference['frames']) != 5:
+        raise ValueError('Stationary fixture requires five reference frames')
+    mapping = dry['frame_mapping']
+    expected = {'mode': 'masked-restoration', 'source_sha256': dry['source_sha256'],
+                'dimensions': list(dimensions), 'seed': 42, 'steps': 20, 'fps': '12',
+                'prompt': PROMPT, 'model': model, 'components': components,
+                'comfy_revision': REVISION, 'frame_mapping': mapping,
+                'authoritative_masks': dry['authoritative_masks']}
+    if regional:
+        expected['regional_geometry'] = dry['geometry']
+    return args, {'stage': stage, 'selected_resolution': resolution, 'spec': expected,
+                  'geometry': dry['geometry'], 'evaluation_indices': list(range(38, 43)) if temporal else list(range(5)),
+                  'reference': reference, 'fixture': str(fixture),
+                  'sampling': {'sampler': 'euler', 'scheduler': 'simple', 'cfg': 5, 'denoise': 1}}
+
+
+def verify(job, planned):
+    record = regional_review.verified_job(job)
+    expected = planned['spec']
+    spec = record['spec']
+    for key in expected.keys() | {'regional_geometry'}:
+        actual, wanted = spec.get(key), expected.get(key)
+        if key == 'authoritative_masks':
+            actual = [row['sha256'] for row in actual or []]
+            wanted = [row['sha256'] for row in wanted]
+        if actual != wanted:
+            raise ValueError(f'{job.name} differs from the benchmark in {key}')
+    workflow_file = job/'workflow.json'
+    if digest(workflow_file) != record.get('workflow_sha256'):
+        raise ValueError('Workflow digest does not match native receipt')
+    workflow = read(workflow_file)
+    length = len(expected['frame_mapping'])
+    def uploads(prefix):
+        return [workflow[f'{prefix}{index}']['inputs']['image'] for index in range(length)]
+
+    if workflow != graph(expected['components'], uploads('frame-'), *expected['dimensions'],
+                         42, PROMPT, 20, uploads('mask-frame-')):
+        raise ValueError('Native workflow differs from the expected benchmark graph')
+    if record.get('inference', {}).get('accelerator') != 'cuda' or not record.get('prompt_id'):
+        raise ValueError('Baseline must be a submitted CUDA inference job')
+    for index in range(length):
+        name, _, _, mask, _ = regional_review.pictures(job, index)
+        if digest(job/'authoritative-masks'/name) != expected['authoritative_masks'][index]['sha256']:
+            raise ValueError('Published authoritative mask differs from the benchmark input')
+        if not mask.getbbox() and (job/'generated'/name).read_bytes() != (job/'source'/name).read_bytes():
+            raise ValueError('Clean frame PNG differs from extracted source')
+    return record
+
+
+def previous_stages(stage, resolution):
+    if stage in RES_STAGE:
+        return list(RES_STAGE)[:list(RES_STAGE).index(stage)]
+    return [resolution] + (list(STAGES)[STAGES.index('t5'):STAGES.index(stage)]
+                           if stage.startswith('t') else [])
+
+
+def blocked(stage, resolution, receipts):
+    for other, receipt in receipts.items():
+        if other != stage and receipt['status'] != 'completed':
+            return f'{other} requires review ({receipt["status"]})'
+    for other in previous_stages(stage, resolution):
+        if other not in receipts:
+            return f'{other} must complete first'
+    if stage.startswith('t'):
+        selected = {receipt['plan']['selected_resolution'] for other, receipt in receipts.items()
+                    if other.startswith('t')}
+        if selected and selected != {resolution}:
+            return 'The temporal ladder already uses a different canvas'
+    return None
+
+
+def receipts(suite):
+    return {path.stem[6:]: read(path) for path in suite.glob('stage-*.json')}
+
+
+def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, resume=False):
+    prior = receipts(suite)
+    receipt = prior.get(stage)
+    path = suite/f'stage-{stage}.json'
+    native_job = project/'native-video'/args.name
+    if receipt:
+        if receipt['plan'] != planned or reuse is not None:
+            raise ValueError('Existing benchmark receipt has a fixed plan and job')
+        job = Path(receipt['job'])
+        if receipt['status'] == 'completed':
+            completed_job(receipt)
+            return job
+        native_receipt = read(job/'job.json') if (job/'job.json').exists() else {}
+        recoverable = native_receipt.get('prompt_id') and native_receipt.get('status') in RECOVERABLE
+        if not resume or not (native_receipt.get('status') == 'completed' or recoverable):
+            raise ValueError('Stage requires manual review. No new submission is permitted')
+    else:
+        reason = blocked(stage, planned['selected_resolution'], prior)
+        if reason:
+            raise ValueError(reason)
+        for other, earlier in prior.items():
+            try:
+                completed_job(earlier)
+            except (OSError, ValueError, KeyError) as error:
+                raise ValueError(f'{other} output requires review before scaling: {error}') from error
+        if resume or (native_job.exists() and reuse is None):
+            raise ValueError('Use explicit verified reuse for an existing job without a suite receipt')
+        job = reuse.resolve(strict=True) if reuse is not None else native_job
+        if job.parent != (project/'native-video'):
+            raise ValueError('Reused job must be inside this project native-video directory')
+        if reuse is not None:
+            verify(job, planned)
+        receipt = {'plan': planned, 'job': str(job), 'reused': reuse is not None}
+    receipt.update(status='attempting', reason=None)
+    native_video.write(path, receipt)
+    try:
+        if job == native_job and not receipt['reused']:
+            args.dry_run = False
+            native_video.run(args, config, project, endpoint, 'cuda')
+        record = verify(job, planned)
+    except (Exception, KeyboardInterrupt) as error:
+        state = read(job/'job.json') if (job/'job.json').exists() else {}
+        status = state.get('status')
+        receipt.update(status=status if status in {'failed', 'corrupt', 'uncertain'} else 'blocked',
+                       reason=str(error) or type(error).__name__, prompt_id=state.get('prompt_id'))
+        native_video.write(path, receipt)
+        raise
+    receipt.update(status='completed', job_sha256=digest(job/'job.json'), prompt_id=record['prompt_id'])
+    native_video.write(path, receipt)
+    return job
+
+
+def completed_job(receipt):
+    job = Path(receipt['job'])
+    if digest(job/'job.json') != receipt['job_sha256']:
+        raise ValueError('Native receipt changed after benchmark completion')
+    return job, verify(job, receipt['plan'])
+
+
+def summarize_method(entry, indices):
+    rows = [row for row in entry['frames'] if row['source_frame'] in indices]
+    spatial_keys = entry['spatial_means']
+    spatial = {}
+    for key in spatial_keys:
+        values = [row['against_ground_truth'][key] for row in rows
+                  if row['against_ground_truth'].get(key) is not None]
+        spatial[key] = mean(values) if values else None
+    temporal = {}
+    for kind in entry['temporal_means']:
+        # The pair ending on the first selected frame crosses the evaluation boundary.
+        values = [row['temporal']['score'] for row in rows[1:] if row['temporal']
+                  and row['temporal']['transition'] == kind and row['temporal']['score'] is not None]
+        temporal[kind] = mean(values) if values else None
+    elapsed = entry['cpu_postprocessing_seconds']
+    return {'spatial': spatial, 'temporal': temporal, 'cpu_postprocessing_seconds': elapsed,
+            'cpu_postprocessing_seconds_per_frame': elapsed/len(entry['frames']) if elapsed is not None else None}
+
+
+def resources(job):
+    summary = job/'resource-summary.json'
+    samples = job/'resources.json'
+    if summary.exists():
+        return read(summary)
+    if samples.exists():
+        from app.resource_summary import summarize
+        return summarize(read(samples)['samples'])
+    return None
+
+
+def report_stage(stage, receipt, output):
+    job = Path(receipt['job'])
+    metrics = resources(job)
+    result = {**receipt, 'resources': metrics}
+    if receipt['status'] != 'completed':
+        return result
+    job, record = completed_job(receipt)
+    plan = receipt['plan']
+    fixture = Path(plan['fixture'])
+    for name, sha in plan['reference']['frames'].items():
+        if digest(fixture/name) != sha:
+            raise ValueError(f'Reference asset changed: {name}')
+    detail = output/stage
+    regional_review.compare([job], detail, fixture/'truth',
+                            fixture/'foreground' if stage.startswith('t') else None,
+                            methods=('poisson',))
+    entries = read(detail/'results.json')['methods']
+    elapsed = record.get('execution_seconds')
+    count = len(record['spec']['frame_mapping'])
+    times = record.get('node_wall_seconds') or {}
+    variant = job/'regional-variants'/'poisson'
+    result.update(report=f'{stage}/report.html', frame_count=count,
+                  poisson_status='verified' if variant.exists() else 'pending offline postprocessing',
+                  backend_seconds=elapsed, backend_seconds_per_frame=elapsed/count if elapsed is not None else None,
+                  node_seconds={'sampling': times.get('sample'), 'conditioning_including_vae_encode': times.get('condition'),
+                                'isolated_vae_encode': None, 'vae_decode': times.get('decode')},
+                  timing_status=record.get('node_timing'),
+                  raw_output_bytes=sum((job/name).stat().st_size for name in record['outputs']),
+                  poisson_output_bytes=sum((variant/name).stat().st_size for name in
+                                           read(variant/'variant.json')['output_hashes']) if variant.exists() else None,
+                  methods={entry['label'].rsplit(' / ', 1)[1]: summarize_method(entry, plan['evaluation_indices'])
+                           for entry in entries})
+    return result
+
+
+def number(value):
+    return '—' if value is None else f'{value:.3f}'
+
+
+def chart(rows, title, horizontal):
+    points = []
+    for row in rows:
+        x = row.get('backend_seconds')
+        if horizontal == 'VRAM GiB':
+            gpu = (row.get('resources') or {}).get('sampled_peaks', {}).get('gpu_used_bytes')
+            x = gpu/2**30 if gpu is not None else None
+        y = row.get('methods', {}).get('poisson', {}).get('spatial', {}).get('mae')
+        if x is not None and y is not None:
+            points.append((x, y, row['plan']['stage']))
+    if not points:
+        return f'<h2>{title}</h2><p>No measured Poisson results available.</p>'
+    xmax = max(x for x, _, _ in points) or 1
+    ymax = max(y for _, y, _ in points) or 1
+    marks = []
+    for x, y, label in points:
+        i, j = 55+350*x/xmax, 220-170*y/ymax
+        marks.append(f'<circle cx="{i:.1f}" cy="{j:.1f}" r="5"><title>{label}: {x:.3f}, {y:.3f}</title></circle>'
+                     f'<text x="{i+7:.1f}" y="{j:.1f}">{label}</text>')
+    return (f'<h2>{title}</h2><svg viewBox="0 0 510 270" width="510" role="img" aria-label="{title}">'
+            '<path d="M55 35V220H443" fill="none" stroke="currentColor"/>'
+            f'<text x="10" y="25">Masked RGB MAE (0–{ymax:.2f})</text>'
+            f'<text x="55" y="250">{horizontal} (0–{xmax:.2f})</text>{"".join(marks)}</svg>')
+
+
+def report(suite):
+    prior = receipts(suite)
+    resolution = next((prior[s]['plan']['selected_resolution'] for s in STAGES
+                       if s in prior and s.startswith('t')), None)
+    output = Path(mkdtemp(prefix='snapshot-', dir=suite))
+    results = {}
+    for stage in STAGES:
+        if stage in prior:
+            try:
+                results[stage] = report_stage(stage, prior[stage], output)
+            except (OSError, ValueError, KeyError) as error:
+                results[stage] = {**prior[stage], 'status': 'blocked', 'reason': str(error)}
+        else:
+            selected = resolution or (prior.get('regional') or {}).get('plan', {}).get('selected_resolution')
+            reason = blocked(stage, selected, prior) if stage in RES_STAGE or selected else 'Choose a practical resolution'
+            results[stage] = {'status': 'blocked' if reason else 'ready', 'reason': reason}
+    native_video.write(output/'results.json', {'schema': 1, 'stages': results})
+    table = []
+    for stage, row in results.items():
+        label = f'<a href="{row["report"]}">{stage}</a>' if 'report' in row else stage
+        canvas = row.get('plan', {}).get('spec', {}).get('dimensions')
+        size = '×'.join(map(str, canvas)) if canvas else '—'
+        scores = [number(row.get('methods', {}).get(method, {}).get('spatial', {}).get('mae'))
+                  for method in ('raw', 'poisson')]
+        gpu = (row.get('resources') or {}).get('sampled_peaks', {}).get('gpu_used_bytes')
+        columns = [size, row.get('frame_count', '—'), row['status'], *scores,
+                   number(row.get('backend_seconds')), number(gpu/2**30 if gpu is not None else None),
+                   row.get('reason') or '']
+        table.append('<tr><th>'+label+'</th>'+''.join(f'<td>{escape(str(value))}</td>' for value in columns)+'</tr>')
+    charts = []
+    for title, stages in [('Resolution', (*RES_STAGE, 'regional')),
+                          ('Temporal window', tuple(s for s in STAGES if s.startswith('t')))]:
+        charts.extend(chart([results[s] for s in stages], f'{title} quality versus {axis}', axis)
+                      for axis in ('backend seconds', 'VRAM GiB'))
+    (output/'report.html').write_text(
+        '<!doctype html><html lang="en"><meta charset="utf-8"><title>Phase 6E native video scaling</title>'
+        '<style>body{font:16px system-ui;margin:2rem}td,th{padding:.45rem;text-align:left}'
+        'svg{max-width:100%}text{font-size:12px}circle{fill:#175da0}</style>'
+        '<h1>Phase 6E native video scaling</h1><a href="results.json">Machine-readable results</a>'
+        '<p>Stationary and temporal trials use different fixtures. Temporal scores use the same central five frames. '
+        'Review repair geometry and differences alongside temporal scores because blur can suppress variation.</p>'
+        '<table><tr><th>Stage</th><th>Canvas</th><th>Frames</th><th>Status</th><th>Raw MAE</th>'
+        '<th>Poisson MAE</th><th>Backend seconds</th><th>Sampled VRAM GiB</th><th>Reason</th></tr>'
+        + ''.join(table) + '</table>' + ''.join(charts) + '</html>', encoding='utf-8')
+    return output/'report.html'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--models', type=Path, default=Path.home()/'ai-video-data/models')
+    commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('prepare')
+    commands.add_parser('report')
+    for action in ('plan', 'run', 'postprocess'):
+        command = commands.add_parser(action)
+        command.add_argument('stage', choices=STAGES)
+        if action in ('plan', 'run'):
+            command.add_argument('--resolution', choices=RES_STAGE)
+        if action == 'run':
+            command.add_argument('--approve', action='store_true', required=True)
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument('--reuse', type=Path)
+            mode.add_argument('--resume', action='store_true')
+    options = parser.parse_args()
+    config = configuration_directory()
+    settings = load_settings('pc-video', config_dir=config)
+    profile = settings.profile
+    if profile['device'] != 'cuda' or profile['inference_provider'] != 'comfyui':
+        parser.error('Phase 6E requires the pc-video CUDA ComfyUI profile')
+    project = settings.projects/'pvrs'
+    suite = project/'benchmarks'/'phase6e'
+    try:
+        with lock(suite):
+            if options.action == 'prepare':
+                prepare = runpy.run_path(str(ROOT/'scripts/native-restoration-acceptance.py'))['prepare']
+                prepare(project/'fixtures')
+                scaling_fixture.prepare(project/'fixtures'/'phase6e-temporal')
+                print(suite)
+            elif options.action == 'report':
+                print(report(suite))
+            elif options.action == 'postprocess':
+                receipt = receipts(suite).get(options.stage)
+                if not receipt or receipt['status'] != 'completed':
+                    raise ValueError('Postprocessing requires a completed benchmark stage')
+                job, _ = completed_job(receipt)
+                print(regional_review.derive(job, 'poisson'))
+            else:
+                args, planned = plan(options.stage, options.resolution, project, config,
+                                     settings.comfy_url, options.models)
+                if options.action == 'plan':
+                    print(json.dumps(planned, indent=2))
+                else:
+                    job = execute(options.stage, suite, project, args, planned, config,
+                                  settings.comfy_url, options.reuse, options.resume)
+                    print(job)
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        parser.exit(1, f'Phase 6E: {error}\n')
+
+
+if __name__ == '__main__':
+    main()

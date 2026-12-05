@@ -37,12 +37,13 @@ def storage(paths, minimum=25*2**30):
     return snapshot
 
 
-def components(config, models):
+def components(config, models=None):
     profile = yaml.safe_load(config.read_text())
     result = {}
     for name, (size, sha) in profile['components'].items():
-        path = models/name
-        if not path.is_file() or path.stat().st_size != size or digest(path) != sha:
+        path = Path(name)
+        if models is not None and (not (models/path).is_file() or (models/path).stat().st_size != size
+                                   or digest(models/path) != sha):
             raise ValueError(f'Missing or invalid checkpoint {name}')
         result[path.parent.name] = {'filename': path.name, 'bytes': size, 'sha256': sha,
             'source': f"https://huggingface.co/{profile['repository']}/resolve/{profile['revision']}/split_files/{name}",

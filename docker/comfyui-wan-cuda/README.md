@@ -458,3 +458,170 @@ On the registered `Ubuntu-24.04` distro, open
 in Windows Explorer. Each job's unprocessed restoration and side-by-side
 video remain in its original directory. Derived playback and lossless
 artifacts live under `regional-variants/<method>/`.
+
+## Phase 6E native video scaling on Rasputin
+
+Run after the reviewed Phase 6E checkout is available. This uses the existing
+dedicated Wan container, its existing three checkpoints and the `pc-video`
+application profile. The application-only changes require no Docker rebuild
+or restart if backend and telemetry are healthy. Keep the Windows telemetry
+helper publishing using the existing deployment procedure.
+
+From Ubuntu WSL2:
+
+```bash
+cd ~/ai-video-remake
+git switch main
+git pull --ff-only origin main
+.venv/bin/python -m pip install -e '.[temporal]'
+.venv/bin/python -m pip check
+.venv/bin/python scripts/check-local-deps.py
+.venv/bin/python -c 'import numpy, cv2; print(numpy.__version__, cv2.__version__)'
+
+export COMFY_URL=http://127.0.0.1:18188
+curl -fsS "$COMFY_URL/system_stats" | python3 -m json.tool
+curl -fsS "$COMFY_URL/object_info/WanVaceToVideo" | python3 -m json.tool
+curl -fsS "$COMFY_URL/queue" | python3 -m json.tool
+curl -fsS http://127.0.0.1:18189/resources | python3 -m json.tool
+sleep 3
+curl -fsS http://127.0.0.1:18189/resources | python3 -m json.tool
+
+run6e() {
+  .venv/bin/python -m app.native_scaling --models /home/tad/ai-video-data/models "$@"
+}
+run6e prepare
+```
+
+Confirm CUDA is visible, the queue is empty, the VACE node exposes
+`control_video` and `control_masks`, and both telemetry requests succeed.
+The native runner also checks the actual installed workflow schema before
+submission. Planning, fixture preparation, postprocessing and reporting
+are offline. Prepare reuses the existing stationary Phase 6C fixture and
+creates a dedicated 81-frame lossless source for temporal scaling.
+
+### Resolution
+
+Planning all five tiers is safe. Every live stage requires a separate
+`run ... --approve` command. The full-frame ladder changes only the model
+canvas. The five source frames, masks, 12 FPS, seed 42, 20 steps, prompt
+and model graph are fixed.
+
+```bash
+for stage in r256 r384 r512 r640 r832; do run6e plan "$stage" || break; done
+```
+
+Start with reuse if the saved Phase 6C stationary job is present.
+
+```bash
+run6e run r256 --approve --reuse projects/pvrs/native-video/phase6c-stationary
+```
+
+If no compatible baseline exists, issue the following command as the initial
+stage. Failed reuse validation leaves no live attempt.
+
+```bash
+run6e run r256 --approve
+```
+
+After each successful stage, run the corresponding offline Poisson and report
+commands. Save and open the printed report path, then review the raw and
+Poisson repairs, telemetry, and geometry before separately approving the next
+tier. For example:
+
+```bash
+run6e postprocess r256
+review=$(run6e report) && explorer.exe "$(wslpath -w "$review")"
+```
+
+Issue each of these lines individually, in order, only after reviewing and
+approving the prior results. Stop at the practical limit.
+
+```bash
+run6e run r384 --approve && run6e postprocess r384 && run6e report
+run6e run r512 --approve && run6e postprocess r512 && run6e report
+run6e run r640 --approve && run6e postprocess r640 && run6e report
+run6e run r832 --approve && run6e postprocess r832 && run6e report
+```
+
+Choose the practical resolution from the completed tiers using visual fidelity
+and headroom. Set `practical` to its stage name. The value below is an example.
+Compare its full-frame result with configuration C, using 8 px conditioning
+expansion and 32 px context.
+
+```bash
+practical=r256
+run6e plan regional --resolution "$practical"
+```
+
+When `practical=r256`, try this reuse command if the matching Phase 6D job is
+available. Use the live command below only when reuse is unavailable or rejected.
+
+```bash
+run6e run regional --resolution "$practical" --approve --reuse projects/pvrs/native-video/phase6d-stationary-C
+```
+
+```bash
+run6e run regional --resolution "$practical" --approve
+```
+
+```bash
+run6e postprocess regional
+review=$(run6e report) && explorer.exe "$(wslpath -w "$review")"
+```
+
+### Temporal window
+
+Keep `practical` fixed. This independent ladder uses full-frame conditioning
+and centered source windows. Absolute source frames 38–42 are the common scoring
+window, with original timestamps and no repeated frames. The per-stage detail
+report also shows metrics for all frames. A stationary five-frame result cannot
+serve as the temporal five-frame baseline because the source clip differs.
+
+```bash
+for stage in t5 t9 t17 t33 t65 t81; do run6e plan "$stage" --resolution "$practical" || break; done
+```
+
+Run one of the following lines at a time and review its report before approving
+the next line:
+
+```bash
+run6e run t5 --resolution "$practical" --approve && run6e postprocess t5 && run6e report
+run6e run t9 --resolution "$practical" --approve && run6e postprocess t9 && run6e report
+run6e run t17 --resolution "$practical" --approve && run6e postprocess t17 && run6e report
+run6e run t33 --resolution "$practical" --approve && run6e postprocess t33 && run6e report
+run6e run t65 --resolution "$practical" --approve && run6e postprocess t65 && run6e report
+run6e run t81 --resolution "$practical" --approve && run6e postprocess t81 && run6e report
+```
+
+### Stop, recovery and reports
+
+Stop after OOM, a resource violation, corrupt output or an unresolved
+submission. The suite retains the stage receipt and blocks fresh stages.
+An interrupted native job with a known prompt ID can be reconciled using the
+same stage and resolution with `--resume`. For example, for an interrupted
+`r384` job:
+
+```bash
+run6e run r384 --approve --resume
+```
+
+Review the local backend queue and history manually when the prompt ID is
+unknown. The benchmark will refuse a second submission. A completed stage
+can be reopened without rerunning inference. Larger canvases and longer
+windows can exceed 8 GiB VRAM, trigger offload and WSL paging, or increase CPU
+and disk use even under the same container limits. Treat sampled peaks as
+lower bounds. Conditioning timing may include VAE encoding, which the stock
+graph does not time separately. Missing timings and telemetry remain unavailable.
+
+Use this command at any point to create a fresh offline report snapshot without
+submitting inference or changing existing videos. It includes blocked stages
+and links to detail playback, magnified repair regions, difference maps and
+per-frame measurements. Raw, Poisson and other existing variants stay in
+their original job folders. Keep the project tree together for playback.
+
+```bash
+review=$(run6e report) && explorer.exe "$(wslpath -w "$review")"
+```
+
+For the default Rasputin checkout, snapshots and stage receipts are under
+`\\wsl.localhost\Ubuntu-24.04\home\tad\ai-video-remake\projects\pvrs\benchmarks\phase6e`.

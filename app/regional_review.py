@@ -151,7 +151,7 @@ def timeline(record, job):
     return [{**row, 'source_pts': str(Fraction(row['source_pts'])-origin)} for row in frames], base
 
 
-def compare(jobs, output, truth=None, annotation=None):
+def compare(jobs, output, truth=None, annotation=None, methods=METHODS):
     from html import escape
     from urllib.parse import quote
 
@@ -189,7 +189,7 @@ def compare(jobs, output, truth=None, annotation=None):
                                      mapping[0]['source_dimensions'], record['spec']['dimensions'])
         radius = geometry['expansion_radius']
         options = [('raw', job/'generated', job/'generated.mp4', None)]
-        for method in METHODS:
+        for method in methods:
             candidate = job/'regional-variants'/method
             if candidate.is_dir():
                 candidate = derive(job, method)  # Verify the existing immutable variant.

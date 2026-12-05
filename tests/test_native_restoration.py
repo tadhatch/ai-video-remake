@@ -73,7 +73,7 @@ def test_resource_summary_distinguishes_peak_types():
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg tools required')
-@pytest.mark.parametrize('case', ('empty', 'intermittent', 'regional'))
+@pytest.mark.parametrize('case', ('empty', 'intermittent', 'regional', 'stationary'))
 def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
     from app import native_video
     module = runpy.run_path(str(ROOT/'scripts/native-restoration-acceptance.py'))
@@ -153,6 +153,30 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
         args.dry_run = False
         with pytest.raises(httpx.ReadTimeout):
             native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
+    if case == 'stationary':
+        from app import native_scaling as scaling
+        args, planned = scaling.plan('r256', None, project, ROOT/'config', endpoint, tmp_path)
+        args.name = 'phase6c-stationary'
+        args.dry_run = False
+        baseline = native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
+        args.name = 'phase6e-r256'
+        suite = project/'suite'
+        suite.mkdir()
+        changed = {**planned, 'spec': {**planned['spec'], 'seed': 43}}
+        with pytest.raises(ValueError, match='seed'):
+            scaling.execute('r256', suite, project, args, changed, ROOT/'config', endpoint, reuse=baseline)
+        assert scaling.execute('r256', suite, project, args, planned, ROOT/'config', endpoint, reuse=baseline) == baseline
+        receipt = scaling.receipts(suite)['r256']
+        job, _ = scaling.completed_job(receipt)
+        from app.regional_review import derive
+        derive(job, 'poisson')
+        output = scaling.report(suite)
+        report = json.loads((output.parent/'results.json').read_text())['stages']['r256']
+        assert set(report['methods']) == {'raw', 'poisson'}
+        assert report['frame_count'] == 5 and report['backend_seconds'] is None
+        assert (output.parent/report['report']).is_file()
+        assert len(calls) == 1
+        return
     job = native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
     assert json.loads((job/'job.json').read_text())['outside_mask_verified']
     assert native_video.run(args, ROOT/'config', project, endpoint, 'cuda') == job
