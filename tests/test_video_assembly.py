@@ -243,3 +243,44 @@ def test_fractional_frame_rate_and_compatible_aac_copy(scene, tmp_path):
     assert master['tracks'][0]['trim_samples'] == 10584
     assert master['tracks'][0]['decoded_pcm_samples_verified'] == 10584
     assert 0 < master['max_timestamp_error_seconds'] <= 0.001001
+
+
+def test_postprocessed_variant_requires_explicit_selection_and_separate_identity(scene):
+    pytest.importorskip('cv2')
+    cli, prepare, project = scene
+    _, directory = prepare()
+    baseline = cli('video-assemble', 'pvrs', 'test', '--output-profile', 'master')
+    with Manifest.open(directory) as manifest:
+        original = {row['frame_index']: (row['output_path'], row['output_sha256']) for row in manifest.rows()}
+    variant = ['--variant', 'test-suite/edge-blend']
+    assert 'variant-unavailable' in cli('video-assembly-plan', 'pvrs', 'test', *variant, code=1)
+    partial = cli('video-assembly-plan', 'pvrs', 'test', '--partial-preview', *variant)
+    assert [row['frame_index'] for row in partial['substitutions']] == [1, 4]
+    result = cli('video-postprocess', 'pvrs', 'test', '--suite', 'test-suite', '--method', 'edge-blend')
+    assert [row['frame_index'] for row in result['frames'] if row['variants']] == [1, 4]
+    kwargs = ['--output-profile', 'master', *variant]
+    assert 'owns this assembly name' in cli('video-assemble', 'pvrs', 'test', *kwargs,
+                                           '--replace', '--output-name', 'master', code=1)
+    candidate = cli('video-assemble', 'pvrs', 'test', *kwargs)
+    receipt = json.loads(Path(candidate['receipt']).read_text())
+    assert candidate['name'] == 'master-test-suite-edge-blend'
+    assert candidate['fingerprint'] != baseline['fingerprint']
+    assert candidate['verification']['pts_ticks'] == baseline['verification']['pts_ticks']
+    assert candidate['verification']['tracks'] == baseline['verification']['tracks']
+    assert candidate['verification']['lossless_frames_verified'] == 6
+    for row in receipt['plan']['frames']:
+        path, fingerprint = original[row['index']]
+        assert digest(project/path) == fingerprint
+        if row['state'] == 'skipped':
+            assert row['original'] == row['selected']
+            assert 'variant_receipt' not in row
+        else:
+            assert digest(Path(row['variant_receipt'])) == row['variant_receipt_sha256']
+            assert row['selected_sha256'] != fingerprint
+    assert cli('video-assembly-verify', 'pvrs', 'test', '--output-name', 'master')[
+        'output_sha256'] == baseline['output_sha256']
+    first = next(row for row in receipt['plan']['frames'] if row.get('variant_receipt'))
+    path = Path(first['variant_receipt'])
+    path.write_text(path.read_text() + '\n')
+    assert 'variant receipt changed' in cli('video-assembly-verify', 'pvrs', 'test',
+                                           '--output-name', candidate['name'], code=1)

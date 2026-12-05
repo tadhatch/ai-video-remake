@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 
-from . import video_cli
+from . import postprocess_cli, video_cli
 
 from .config import configuration_directory, load_settings, projects_directory
 from .inpaint import analyze_source, completion_statistics, configured_cache, read_frame_provenance, repair_job
@@ -74,6 +74,7 @@ def main(argv=None):
         command.add_argument('--sampler')
         command.add_argument('--scheduler')
         command.add_argument('--timeout', type=float, default=1800)
+    postprocess_cli.register(commands)
     video_cli.register(commands)
     args = vars(parser.parse_args(argv))
     try:
@@ -81,7 +82,9 @@ def main(argv=None):
         directory = configuration_directory(args.pop('config_dir'))
         profile, model = args.pop('profile'), args.pop('model')
         settings_loader = partial(load_settings, profile, model, directory)
-        if command in video_cli.COMMANDS:
+        if command in postprocess_cli.COMMANDS:
+            result = postprocess_cli.execute(command, args, directory, projects_directory())
+        elif command in video_cli.COMMANDS:
             result = video_cli.execute(command, args, directory, profile=profile, model=model)
         elif command in ('validate-mask', 'analyze-mask', 'preview-mask', 'inpaint'):
             provider = load_provider(args.pop('provider'), directory)
@@ -131,7 +134,7 @@ def main(argv=None):
         print(result)
         return 0
     except KeyboardInterrupt:
-        if command not in (*video_cli.REPAIR_COMMANDS, *video_cli.video_assembly_cli.COMMANDS,
+        if command not in (*postprocess_cli.COMMANDS, *video_cli.REPAIR_COMMANDS, *video_cli.video_assembly_cli.COMMANDS,
                            *video_cli.video_temporal_cli.COMMANDS):
             raise
         print('Interrupted. Saved work is available for resumption.', file=sys.stderr)

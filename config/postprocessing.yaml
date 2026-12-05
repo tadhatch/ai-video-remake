@@ -1,0 +1,7 @@
+# This is an opt-in configuration for the postprocess commands.
+methods:
+  color-luma: {strength: 0.7, boundary_width: 4, min_context_pixels: 12, max_shift: 24}
+  color-chroma: {strength: 0.8, boundary_width: 4, min_context_pixels: 12, max_shift: 45}
+  edge-blend: {strength: 0.75, boundary_width: 4, min_context_pixels: 12}
+  feather: {boundary_width: 6}
+  poisson: {strength: 0.9, boundary_width: 2, min_context_pixels: 12, max_shift: 50, iterations: 180, screening: 0.025}

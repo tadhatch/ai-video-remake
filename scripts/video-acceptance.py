@@ -15,6 +15,14 @@ DAMAGE = {1, 4}
 VFR_TIMESTAMPS = [0, 40, 120, 160, 280, 320]
 
 
+def clean_frame(index, size):
+    width, height = size
+    image = Image.new('RGB', size)
+    image.putdata([(120 + (x * 9 + y * 3) % 89, 75 + (x * 7 + index * 11) % 85,
+                    46 + (y * 2 + index * 8) % 78) for y in range(height) for x in range(width)])
+    return image
+
+
 def fixture(directory, *, vfr=True, size=(160, 96), audio=True):
     directory.mkdir(parents=True, exist_ok=True)
     masks = directory / 'masks'
@@ -24,11 +32,8 @@ def fixture(directory, *, vfr=True, size=(160, 96), audio=True):
         return target, masks
     durations = ('0.04', '0.08', '0.04', '0.12', '0.04', '0.04') if vfr else ('0.04',) * 6
     playlist = ['ffconcat version 1.0']
-    width, height = size
     for index, duration in enumerate(durations):
-        image = Image.new('RGB', size)
-        image.putdata([(120 + (x * 9 + y * 3) % 89, 75 + (x * 7 + index * 11) % 85,
-                        46 + (y * 2 + index * 8) % 78) for y in range(height) for x in range(width)])
+        image = clean_frame(index, size)
         mask = Image.new('L', size)
         if index in DAMAGE:
             ImageDraw.Draw(mask).polygon([(6, 15), (13, 11), (18, 19), (10, 21), (7, 28)], fill=255)

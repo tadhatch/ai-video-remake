@@ -111,12 +111,14 @@ def master_inputs(manifest, master):
         selected = Path(frame['selected'])
         project = manifest.directory.parent.parent
         selected = project_file(manifest, str(selected.relative_to(project)))
-        receipt_path = selected.with_name('job.yaml')
+        variant = frame.get('variant_receipt')
+        job = Path(variant).parents[3] if variant else selected.parent
+        receipt_path = project_file(manifest, str((job/'job.yaml').relative_to(project)))
         receipt = yaml.safe_load(receipt_path.read_text())
         if (receipt['input_sha256'] != frame['original_sha256']
                 or receipt['status'] != 'completed' or not receipt['outside_mask_verified']):
             raise ValueError(f'Still-image receipt disagrees with assembled frame {frame["index"]}')
-        mask = project_file(manifest, str(selected.with_name('mask.png').relative_to(project)))
+        mask = project_file(manifest, str((job/'mask.png').relative_to(project)))
         if digest(mask) != receipt['mask']['snapshot_sha256']:
             raise ValueError(f'Approved mask snapshot changed for frame {frame["index"]}')
         frame.update(mask=mask, mask_sha256=receipt['mask']['snapshot_sha256'])

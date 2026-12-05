@@ -24,6 +24,7 @@ def register(commands):
             continue
         parser.add_argument('--output-profile', choices=tuple(EXTENSIONS), default='preview')
         parser.add_argument('--output-name')
+        parser.add_argument('--variant', metavar='SUITE/METHOD', help='Select a saved postprocessing variant')
         parser.add_argument('--audio', choices=('auto', 'copy', 'aac', 'omit'))
         parser.add_argument('--crf', type=int)
         parser.add_argument('--preset', choices=H264_PRESETS)
@@ -53,6 +54,12 @@ def assembly_settings(config, args):
         raise ValueError('H.264 settings apply only to previews')
     if profile != 'comparison' and any(args[key] for key in ('magnify', 'show_masks', 'annotate')):
         raise ValueError('Diagnostic overlays apply only to the comparison profile')
+    settings.pop('variant', None)
+    if args.get('variant'):
+        from .postprocess import variant_parts
+
+        variant_parts(args['variant'])
+        settings['variant'] = args['variant']
     return {**settings, 'profile': profile, 'partial': args['partial_preview'],
             'magnify': args['magnify'], 'masks': args['show_masks'], 'annotate': args['annotate']}
 
@@ -73,6 +80,9 @@ def execute(manifest, command, args, config):
         if command == 'video-assembly-plan' or args.get('dry_run'):
             return {**summary(plan), 'storage': estimate}
         print(json.dumps({'assembly_plan': summary(plan), 'storage': estimate}), file=sys.stderr, flush=True)
-        record = assemble(manifest, plan, args['output_name'] or settings['profile'], replace=args['replace'])
+        name = settings['profile']
+        if settings.get('variant'):
+            name += '-' + settings['variant'].replace('/', '-')
+        record = assemble(manifest, plan, args['output_name'] or name, replace=args['replace'])
         return {**{key: value for key, value in record.items() if key != 'plan'},
                 'playback_report': str(playback_report(manifest))}

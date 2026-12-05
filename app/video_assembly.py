@@ -38,6 +38,16 @@ class Frame:
     mask: Path = None
     mask_sha256: str = None
     substitution: str = None
+    variant_receipt: str = None
+    variant_receipt_sha256: str = None
+
+    def receipt(self):
+        result = {**asdict(self), 'pts': str(self.pts), 'duration': str(self.duration),
+                  'original': str(self.original), 'selected': str(self.selected),
+                  'mask': str(self.mask) if self.mask else None}
+        if self.variant_receipt is None:
+            del result['variant_receipt'], result['variant_receipt_sha256']
+        return result
 
 
 @dataclass(frozen=True)
@@ -55,9 +65,7 @@ class Assembly:
 
     def receipt(self):
         return {**asdict(self), 'source': str(self.source), 'origin': str(self.origin),
-                'frames': [{**asdict(frame), 'pts': str(frame.pts), 'duration': str(frame.duration),
-                            'original': str(frame.original), 'selected': str(frame.selected),
-                            'mask': str(frame.mask) if frame.mask else None} for frame in self.frames]}
+                'frames': [frame.receipt() for frame in self.frames]}
 
     @classmethod
     def from_receipt(cls, value):
@@ -150,7 +158,7 @@ def streams_for(source, source_info, settings, video_index):
 
 
 def frame_paths(manifest, row, settings, repair_key):
-    reason = None
+    reason = variant_receipt = variant_sha = None
     state = row['repair_status']
     if row['extraction_status'] != 'extracted' or not valid_frame(manifest, row):
         raise ValueError(f'{row["frame_id"]}: original extracted PNG is missing or corrupt')
@@ -172,6 +180,21 @@ def frame_paths(manifest, row, settings, repair_key):
             state, reason = 'stale', 'Repair attempt no longer matches the current approval or output identity'
         else:
             selected, selected_sha = project_file(manifest, row['output_path']), row['output_sha256']
+            if settings.get('variant'):
+                from .postprocess import read_job, verify_variant
+
+                try:
+                    inputs = read_job(selected.parent, selected_sha)
+                    if (inputs.hashes['source_sha256'] != row['frame_sha256']
+                            or inputs.approved_snapshot_sha256 != row['mask_sha256']
+                            or inputs.hashes['mask_sha256'] != row['mask_sha256']):
+                        raise ValueError('Variant source or mask disagrees with the verified frame')
+                    result, output, receipt = verify_variant(inputs, settings['variant'])
+                    variant_sha, variant_receipt = digest(receipt), str(receipt)
+                    selected, selected_sha = output, result['output_sha256']
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    state, reason = 'variant-unavailable', str(error)
+                    selected, selected_sha = original, row['frame_sha256']
     if state not in ('completed', 'skipped'):
         reason = reason or row['repair_error'] or row['analysis_error'] or f'Repair state is {state}'
         if not settings['partial']:
@@ -180,7 +203,7 @@ def frame_paths(manifest, row, settings, repair_key):
     if settings['profile'] == 'comparison' and (settings['masks'] or settings['magnify']):
         if row['analysis_status'] in ('valid', 'review_required') and valid_snapshot(manifest, row):
             mask = manifest.artifact(row['mask_path'])
-    return original, selected, selected_sha, state, reason, mask
+    return original, selected, selected_sha, state, reason, mask, variant_receipt, variant_sha
 
 
 def final_duration(rows, stream, base):
@@ -257,11 +280,13 @@ def build_assembly(manifest, source, settings):
     for index, row in enumerate(rows):
         if row['frame_index'] != index:
             raise ValueError('Frame manifest contains a missing frame index')
-        original, selected, selected_sha, state, reason, mask = frame_paths(manifest, row, settings, repair_key)
+        original, selected, selected_sha, state, reason, mask, variant, variant_sha = frame_paths(
+            manifest, row, settings, repair_key)
         duration = (row['duration_ticks'] * base if row['duration_ticks'] and row['duration_ticks'] > 0
                     else (rows[index+1]['pts'] - row['pts']) * base if index + 1 < len(rows) else final)
         frames.append(Frame(index, row['pts'] * base, duration, original, row['frame_sha256'],
-                            selected, selected_sha, state, mask, row['mask_sha256'] if mask else None, reason))
+                            selected, selected_sha, state, mask, row['mask_sha256'] if mask else None, reason,
+                            variant, variant_sha))
     starts = [stream_start(by_index[track['source_index']]) for track in tracks if track['action'] != 'omitted']
     origin = min([frames[0].pts, *(start for start in starts if start is not None)])
     if profile == 'comparison':
@@ -493,6 +518,8 @@ def check_inputs(plan):
         if digest(frame.original) != frame.original_sha256 or (
                 frame.selected != frame.original and digest(frame.selected) != frame.selected_sha256):
             raise ValueError(f'Assembly input content changed for frame {frame.index}')
+        if frame.variant_receipt and digest(Path(frame.variant_receipt)) != frame.variant_receipt_sha256:
+            raise ValueError(f'Assembly variant receipt changed for frame {frame.index}')
         if frame.mask and digest(frame.mask) != frame.mask_sha256:
             raise ValueError(f'Assembly diagnostic mask changed for frame {frame.index}')
     if digest(plan.source) != plan.source_sha256:
@@ -503,6 +530,8 @@ def assemble(manifest, plan, name, *, replace=False):
     directory = name_directory(manifest, name)
     current = read_receipt(manifest, name)
     identity = file_identity(plan)
+    if current and current['plan']['settings'].get('variant') != plan.settings.get('variant'):
+        raise ValueError('A different variant or baseline owns this assembly name. Choose a new name.')
     if current and not replace:
         if (current['fingerprint'] == identity and Path(current['output']).is_file()
                 and digest(Path(current['output'])) == current['output_sha256']):
@@ -546,7 +575,8 @@ def verify_published(manifest, name):
         raise ValueError('Published assembly does not belong to this video source')
     root = manifest.directory.parent.parent.resolve()
     for frame in plan.frames:
-        for path in (frame.original, frame.selected, frame.mask):
+        variant = Path(frame.variant_receipt) if frame.variant_receipt else None
+        for path in (frame.original, frame.selected, frame.mask, variant):
             if path is not None and (not path.is_relative_to(root)
                                      or path != project_file(manifest, str(path.relative_to(root)))):
                 raise ValueError('Published assembly contains an invalid input reference')

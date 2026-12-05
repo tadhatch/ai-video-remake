@@ -749,3 +749,66 @@ PTS. They link the existing verified playback videos. The lossless
 assemblies, original frames, repaired PNGs, and earlier reports remain
 untouched. Optical flow is only used to align measurements; it does not
 alter any video output.
+
+## Spatial variants of saved repairs
+
+Spatial postprocessing is opt-in and uses the CPU. Install the same
+OpenCV and NumPy extra used by temporal diagnostics. Generate a named
+suite from an existing verified still-image job or video repair manifest.
+
+```bash
+python -m pip install -e '.[temporal]'
+ai-video-remake postprocess-job pvrs 65d1a510742e4be6bcb04a37962df96f \
+  --suite phase4b --method poisson
+ai-video-remake video-postprocess pvrs phase3b-motion --suite phase4b
+ai-video-remake video-postprocess pvrs phase3b-motion --disable
+ai-video-remake video-assemble pvrs phase3b-motion --variant phase4b/poisson
+ai-video-remake video-assemble pvrs phase3b-motion --output-profile master \
+  --variant phase4b/poisson
+ai-video-remake video-assembly-verify pvrs phase3b-motion --output-name master-phase4b-poisson
+```
+
+The optional `--method` flag can be repeated. Omitting it evaluates all
+methods independently. The default settings live in
+`config/postprocessing.yaml`. To change settings, pass
+`--postprocess-config PATH` and choose a new suite name.
+
+- `color-luma` and `color-chroma` fit separate, bounded median offsets in
+  Lab using nearby unmasked pixels. They can leave misplaced structure
+  visible, and saturated pixels can clip when converted back to RGB.
+- `edge-blend` blends toward the nearest valid neighbors in an inward
+  band. It can soften real edges that cross the repair boundary.
+- `feather` reuses existing feathering as an experimental comparator.
+  It mixes original masked pixels with the repair and can reveal damage.
+- `poisson` uses screened gradient-domain blending. It propagates
+  boundary color corrections while following gradients already present
+  in the repair. It can smooth texture and leave false geometry visible.
+
+Screened Poisson is the preferred experimental seam and color correction
+method from the Phase 4B comparison.
+
+Variants are saved alongside the verified job under
+`postprocess/<suite>/<method>/`. The receipt records source, mask,
+baseline, and candidate hashes, method version and configuration, and
+processing time. Empty masks bypass processing. All saved variants
+preserve exact pixels outside the approved mask. Context-based methods
+keep the baseline when there are too few trusted neighbors.
+
+Without `--variant`, assembly uses the existing verified inference output.
+With an explicit variant, assembly uses a separate identity such as
+`master-phase4b-poisson` and still uses the original frames for validated
+empty masks. Strict assembly fails if any required variant is missing
+or fails verification. Masters verify the exact selected frame pixels.
+H.264 previews are lossy.
+
+Rebuild the local evaluation from saved sailboat, VFR, landscape, and
+brick repairs without calling ComfyUI.
+
+```bash
+PYTHONPATH=. python scripts/postprocess-acceptance.py --project pvrs
+```
+
+Open `projects/pvrs/benchmarks/phase4b-spatial/report.html` for repair
+crops, difference maps, measurements, and synchronized sailboat playback
+at 0.160 s and 0.520 s. The report links to other files within the project
+and works offline when kept with those files.
