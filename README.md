@@ -962,3 +962,19 @@ and frame durations, and the receipt retains absolute source PTS.
 The preview MP4s are lossy. This phase supports fixed dimensions,
 unrotated square pixels and 8-bit opaque input. Output clips are silent.
 See the [Rasputin acceptance commands](docker/comfyui-wan-cuda/README.md#phase-6c-masked-acceptance).
+
+### Supervised Phase 6E benchmark retry on Rasputin
+
+With the existing CUDA backend and Windows telemetry healthy, run from the
+repository checkout in Ubuntu WSL2:
+
+```bash
+.venv/bin/python -m app.native_scaling --models /home/tad/ai-video-data/models \
+  run t65 --resolution r512 --approve --retry-failed --max-temperature-c 85
+```
+
+The previous prompt must have a verified terminal failure and the backend
+queue must be empty. The retry uses a separate attempt directory and preserves
+existing artifacts. New attempts default to an 83°C stop threshold.
+See the [Phase 6E.1 runbook](docker/comfyui-wan-cuda/README.md#phase-6e1-supervised-t65-retry)
+for recovery and offline reporting.

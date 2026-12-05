@@ -16,7 +16,7 @@ from PIL import Image
 
 from .comfy import BackendExecutionError, execution_seconds
 from .comfy_video import ComfyVideo, graph, node_times, observe, validate_graph
-from .cuda_video import collect, limit_reason, loopback
+from .cuda_video import collect, limit_reason, loopback, thermal_threshold
 from . import native_restore
 from .resource_summary import publish_summary
 from .video_manifest import atomic_bytes
@@ -169,11 +169,14 @@ def watch(client, prompt_id, timeout, pid, job, samples, cuda=None):
     raise TimeoutError(f'Prompt {prompt_id} may still be active')
 
 
-def submit_once(client, workflow, state, persist, client_id=None):
+def submit_once(client, workflow, state, persist, client_id=None, previous_prompt_ids=()):
     state['status'] = 'submitting'
     persist()
     try:
-        state['prompt_id'] = (client.submit(workflow, client_id=client_id) if client_id else client.submit(workflow))
+        prompt_id = client.submit(workflow, client_id=client_id) if client_id else client.submit(workflow)
+        if prompt_id in previous_prompt_ids:
+            raise RuntimeError('Backend acknowledged submission with a previous attempt prompt ID')
+        state['prompt_id'] = prompt_id
     except (RuntimeError, httpx.HTTPError) as error:
         state.update(status='uncertain', error=str(error))
         persist()
@@ -220,6 +223,10 @@ def complete_masked(job, state, length):
 def run(args, config, project, endpoint, device='mps'):
     endpoint = loopback(endpoint)
     cuda = None
+    override = getattr(args, 'max_temperature_c', None)
+    temperature = thermal_threshold(override)
+    if override is not None and device != 'cuda':
+        raise ValueError('GPU temperature override requires CUDA')
     masked = getattr(args, 'mask_manifest', None)
     strategy = getattr(args, 'strategy', 'full-frame')
     padding = getattr(args, 'context_padding', 32)
@@ -234,7 +241,7 @@ def run(args, config, project, endpoint, device='mps'):
             raise ValueError('CUDA requires a loopback telemetry endpoint and capacity-based memory and paging limits')
         cuda = {'url': loopback(args.cuda_telemetry),
                   'limits': {'min_available_bytes': available*2**20, 'max_paging_growth_bytes': paging*2**20,
-                             'min_free_bytes': STOP['minimum_free_bytes'], 'max_temperature_c': 83}}
+                             'min_free_bytes': STOP['minimum_free_bytes'], 'max_temperature_c': temperature}}
     elif not planning and (device != 'mps' or not args.backend_pid or args.backend_pid < 1):
         raise ValueError('The Mac MPS profile requires its local backend PID')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,48}', args.name):
@@ -404,7 +411,10 @@ def run(args, config, project, endpoint, device='mps'):
             state['workflow_sha256'] = digest(job/'workflow.json')
             samples = [first]
             observer = observe(endpoint.rstrip('/'), str(uuid.uuid4()), job)
-            submit_once(client, workflow, state, persist, observer)
+            previous_prompt_ids = getattr(args, 'previous_prompt_ids', ())
+            if previous_prompt_ids:
+                client.terminal_failure(previous_prompt_ids[-1])
+            submit_once(client, workflow, state, persist, observer, previous_prompt_ids)
         try:
             history = client.completed(state['prompt_id']) if recovering else None
             if history is None:

@@ -625,3 +625,42 @@ review=$(run6e report) && explorer.exe "$(wslpath -w "$review")"
 
 For the default Rasputin checkout, snapshots and stage receipts are under
 `\\wsl.localhost\Ubuntu-24.04\home\tad\ai-video-remake\projects\pvrs\benchmarks\phase6e`.
+
+### Phase 6E.1 supervised t65 retry
+
+Keep the existing CUDA backend and Windows telemetry helper running. Verify
+readiness and an empty queue using the Phase 6E commands above. Keep the same
+ComfyUI process so its in-memory history can confirm the previous t65 prompt.
+A missing history entry, an active queue, or an unreachable backend blocks
+the retry. Run this on Rasputin after updating the checkout:
+
+```bash
+cd /home/tad/ai-video-remake
+git pull --ff-only origin main
+export COMFY_URL=http://127.0.0.1:18188
+.venv/bin/python -m app.native_scaling --models /home/tad/ai-video-data/models \
+  run t65 --resolution r512 --approve --retry-failed --max-temperature-c 85
+```
+
+The retry creates a new attempt directory (normally `phase6e-t65-attempt-2`)
+and preserves the first job, workflow, and telemetry. The 85°C stop threshold
+applies only to that attempt. The default for new attempts remains 83°C.
+The allowed override range is 83–85°C. Hardware protections, memory, paging,
+disk, and telemetry guards retain their existing behavior.
+
+If the client connection drops and the retry has a known prompt ID, reconcile
+using the same thermal threshold and `--resume` in place of `--retry-failed`.
+An ambiguous acknowledgement requires manual inspection. A terminal failure
+requires another explicit decision.
+
+After successful completion, generate screened Poisson and the report offline:
+
+```bash
+.venv/bin/python -m app.native_scaling postprocess t65 &&
+review=$(.venv/bin/python -m app.native_scaling report) &&
+printf '%s\n' "$(wslpath -w "$review")" &&
+explorer.exe "$(wslpath -w "$review")"
+```
+
+The report compares completed quality results and shows each attempt's
+thermal limit, telemetry, timing, and prompt ID separately. Stop at t65 for review.

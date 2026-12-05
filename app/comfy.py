@@ -15,10 +15,12 @@ class SubmissionUncertain(RuntimeError):
     """ComfyUI responded to submission without a usable acknowledgement."""
 
 
-def execution_seconds(history):
+def execution_seconds(history, *, include_failures=False):
     events = dict(history.get('status', {}).get('messages', []))
     start = events.get('execution_start', {}).get('timestamp')
-    end = events.get('execution_success', {}).get('timestamp')
+    terminal_events = ('execution_success', 'execution_interrupted', 'execution_error') if include_failures else (
+        'execution_success',)
+    end = next((events[event].get('timestamp') for event in terminal_events if event in events), None)
     return (end - start) / 1000 if start is not None and end is not None and end >= start else None
 
 

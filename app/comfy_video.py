@@ -27,6 +27,38 @@ class ComfyVideo(ComfyClient):
         if len(running) == 1 and running[0][1] == job_id:
             self.http.post('interrupt', json={'prompt_id': job_id}).raise_for_status()
 
+    def terminal_failure(self, prompt_id):
+        """Require live, prompt-correlated evidence and a strictly idle queue."""
+        def require_idle():
+            queue = self._json('GET', 'queue')
+            if not isinstance(queue, dict) or any(queue.get(key) != []
+                                                   for key in ('queue_running', 'queue_pending')):
+                raise ValueError('ComfyUI queue is active or ambiguous')
+
+        require_idle()
+        entries = self._json('GET', f'history/{prompt_id}')
+        history = entries.get(prompt_id) if isinstance(entries, dict) else None
+        status = history.get('status') if isinstance(history, dict) else None
+        messages = status.get('messages') if isinstance(status, dict) else None
+        if (not isinstance(messages, list) or status.get('status_str') != 'error'
+                or status.get('completed') is not False):
+            raise ValueError('ComfyUI did not confirm a terminal unsuccessful prompt')
+        failure = None
+        for message in messages:
+            if not isinstance(message, list) or len(message) != 2 or not isinstance(message[1], dict):
+                raise ValueError('Ambiguous ComfyUI history event')
+            event, data = message
+            if event == 'execution_success':
+                raise ValueError('ComfyUI history includes successful execution')
+            if event in ('execution_interrupted', 'execution_error'):
+                if data.get('prompt_id') != prompt_id or failure is not None:
+                    raise ValueError('Ambiguous ComfyUI terminal event')
+                failure = message
+        if failure is None:
+            raise ValueError('ComfyUI terminal failure event is missing')
+        require_idle()
+        return history
+
     def validate(self, workflow):
         schemas = {kind: self._json('GET', f'object_info/{kind}').get(kind)
                    for kind in sorted({node['class_type'] for node in workflow.values()})}

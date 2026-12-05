@@ -7,7 +7,7 @@ from pathlib import Path
 from .video_manifest import atomic_bytes
 
 
-def summarize(samples):
+def summarize(samples, thresholds=None):
     def values(key):
         result = []
         for sample in samples:
@@ -27,6 +27,7 @@ def summarize(samples):
         return max(0, max(eligible)-eligible[0]) if eligible else None
 
     return {'schema': 1, 'sample_count': len(samples),
+            'thresholds': thresholds,
             'sampled_peaks': {key: reduce(key, max) for key in (
                 'gpu_used_bytes', 'allocated_bytes', 'reserved_bytes', 'container_memory_bytes',
                 'rss_bytes', 'temperature_c', 'gpu_utilization_percent')},
@@ -41,7 +42,7 @@ def summarize(samples):
 def publish_summary(path):
     receipt = json.loads(path.read_text())
     result = path.with_name('resource-summary.json')
-    atomic_bytes(result, (json.dumps(summarize(receipt['samples']), indent=2, allow_nan=False)+'\n').encode())
+    atomic_bytes(result, (json.dumps(summarize(receipt['samples'], receipt.get('thresholds')), indent=2, allow_nan=False)+'\n').encode())
     return result
 
 

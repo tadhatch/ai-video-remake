@@ -96,3 +96,28 @@ def test_fractional_gpu_values_preserve_temperature_guard():
     assert limit_reason(reading, initial, LIMITS, now=100) is None
     assert 'temperature' in limit_reason({**reading, 'temperature_c': 83.01}, initial, LIMITS, now=100)
     assert limit_reason({**reading, 'temperature_c': float('nan')}, initial, LIMITS, now=100)
+
+
+@pytest.mark.parametrize('value', ['nan', 'inf', '-inf', 'off', '82.9', '85.01', True])
+def test_invalid_thermal_overrides(value):
+    from app.cuda_video import thermal_threshold
+
+    with pytest.raises(ValueError, match='between 83 and 85'):
+        thermal_threshold(value)
+
+
+def test_thermal_override_only_changes_temperature_guard():
+    from app.cuda_video import thermal_threshold
+
+    initial = telemetry()
+    warm = {**initial, 'temperature_c': 84.5}
+    assert thermal_threshold() == 83
+    assert 'temperature' in limit_reason(warm, initial, LIMITS, now=100)
+    raised = {**LIMITS, 'max_temperature_c': thermal_threshold('85')}
+    assert limit_reason(warm, initial, raised, now=100) is None
+    assert 'temperature' in limit_reason({**warm, 'temperature_c': 85}, initial, raised, now=100)
+    for key, value, reason in [('disk_free_bytes', 99, 'disk'), ('wsl_swap_bytes', 310, 'paging'),
+                               ('container_memory_bytes', 570, 'container'), ('wsl_available_bytes', 99, 'headroom')]:
+        assert reason in limit_reason({**warm, key: value}, initial, raised, now=100)
+    assert 'stale' in limit_reason(warm, initial, raised, now=116)
+    assert 'missing' in limit_reason({}, initial, raised, now=100)

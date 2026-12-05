@@ -8,10 +8,15 @@ from pathlib import Path
 import runpy
 from statistics import mean
 from tempfile import mkdtemp
+import time
 from types import SimpleNamespace
 
 from app import native_video, regional_review, scaling_fixture
-from app.comfy_video import graph
+import httpx
+
+from app.comfy import execution_seconds
+from app.comfy_video import ComfyVideo, graph
+from app.cuda_video import loopback, thermal_threshold
 from app.config import ROOT, configuration_directory, load_settings
 from app.video_media import digest
 
@@ -105,10 +110,7 @@ def plan(stage, resolution, project, config, endpoint, models):
                   'sampling': {'sampler': 'euler', 'scheduler': 'simple', 'cfg': 5, 'denoise': 1}}
 
 
-def verify(job, planned):
-    record = regional_review.verified_job(job)
-    expected = planned['spec']
-    spec = record['spec']
+def verify_spec(job, spec, expected):
     for key in expected.keys() | {'regional_geometry'}:
         actual, wanted = spec.get(key), expected.get(key)
         if key == 'authoritative_masks':
@@ -116,6 +118,12 @@ def verify(job, planned):
             wanted = [row['sha256'] for row in wanted]
         if actual != wanted:
             raise ValueError(f'{job.name} differs from the benchmark in {key}')
+
+
+def verify(job, planned):
+    record = regional_review.verified_job(job)
+    expected = planned['spec']
+    verify_spec(job, record['spec'], expected)
     workflow_file = job/'workflow.json'
     if digest(workflow_file) != record.get('workflow_sha256'):
         raise ValueError('Workflow digest does not match native receipt')
@@ -164,23 +172,65 @@ def receipts(suite):
     return {path.stem[6:]: read(path) for path in suite.glob('stage-*.json')}
 
 
-def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, resume=False):
+def retry_attempt(receipt, state, native_job, endpoint, threshold):
+    job = Path(receipt['job'])
+    prompt_id = state.get('prompt_id')
+    if (receipt['status'] != 'failed' or state.get('status') != 'failed'
+            or not isinstance(prompt_id, str) or not prompt_id
+            or (receipt.get('prompt_id') and receipt['prompt_id'] != prompt_id)):
+        raise ValueError('Retry requires a recorded failed attempt with a known prompt ID')
+    if job.parent != native_job.parent or job.resolve() != job:
+        raise ValueError('Previous attempt must be inside the native-video directory')
+    verify_spec(job, state['spec'], receipt['plan']['spec'])
+    local_endpoint = loopback(endpoint)
+    if state['spec'].get('backend') != local_endpoint:
+        raise ValueError('Retry must verify the original ComfyUI endpoint')
+    try:
+        with ComfyVideo(local_endpoint) as client:
+            history = client.terminal_failure(prompt_id)
+    except (httpx.HTTPError, RuntimeError) as error:
+        raise ValueError(f'Cannot verify terminal failure with ComfyUI: {error}') from error
+    number = receipt.get('attempt_number', 1) + 1
+    new_job = native_job.with_name(f'{native_job.name}-attempt-{number}')
+    if new_job.exists() or new_job.is_symlink():
+        raise ValueError('Retry attempt directory already exists')
+    previous = {key: value for key, value in receipt.items() if key not in ('plan', 'previous_attempts')}
+    previous.update(prompt_id=prompt_id, attempt_number=number-1, terminal_backend_history=history,
+                    job_sha256=digest(job/'job.json'))
+    return {'plan': receipt['plan'], 'job': str(new_job), 'reused': False,
+            'attempt_number': number, 'max_temperature_c': threshold, 'started_epoch': time.time(),
+            'previous_attempts': [*receipt.get('previous_attempts', []), previous]}
+
+
+def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, resume=False, retry_failed=False):
     prior = receipts(suite)
     receipt = prior.get(stage)
     path = suite/f'stage-{stage}.json'
     native_job = project/'native-video'/args.name
+    threshold = thermal_threshold(getattr(args, 'max_temperature_c', None))
     if receipt:
         if receipt['plan'] != planned or reuse is not None:
             raise ValueError('Existing benchmark receipt has a fixed plan and job')
         job = Path(receipt['job'])
         if receipt['status'] == 'completed':
+            if retry_failed:
+                raise ValueError('A completed benchmark cannot be retried')
             completed_job(receipt)
             return job
         native_receipt = read(job/'job.json') if (job/'job.json').exists() else {}
-        recoverable = native_receipt.get('prompt_id') and native_receipt.get('status') in RECOVERABLE
-        if not resume or not (native_receipt.get('status') == 'completed' or recoverable):
-            raise ValueError('Stage requires manual review. No new submission is permitted')
+        if retry_failed:
+            receipt = retry_attempt(receipt, native_receipt, native_job, endpoint, threshold)
+            job = Path(receipt['job'])
+        else:
+            recoverable = native_receipt.get('prompt_id') and native_receipt.get('status') in RECOVERABLE
+            if not resume or not (native_receipt.get('status') == 'completed' or recoverable):
+                raise ValueError('Stage requires manual review. No new submission is permitted')
+            effective = native_receipt.get('spec', {}).get('cuda_telemetry', {}).get('limits', {})
+            if threshold != thermal_threshold(effective.get('max_temperature_c')):
+                raise ValueError('Resume requires the same thermal threshold as the existing attempt')
     else:
+        if retry_failed:
+            raise ValueError('No failed benchmark attempt exists to retry')
         reason = blocked(stage, planned['selected_resolution'], prior)
         if reason:
             raise ValueError(reason)
@@ -196,22 +246,30 @@ def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, 
             raise ValueError('Reused job must be inside this project native-video directory')
         if reuse is not None:
             verify(job, planned)
-        receipt = {'plan': planned, 'job': str(job), 'reused': reuse is not None}
+        receipt = {'plan': planned, 'job': str(job), 'reused': reuse is not None,
+                   'attempt_number': 1, 'started_epoch': time.time()}
+        if not reuse:
+            receipt['max_temperature_c'] = threshold
     receipt.update(status='attempting', reason=None)
     native_video.write(path, receipt)
     try:
-        if job == native_job and not receipt['reused']:
-            args.dry_run = False
-            native_video.run(args, config, project, endpoint, 'cuda')
+        if not receipt['reused']:
+            attempt_args = SimpleNamespace(**vars(args))
+            attempt_args.name = job.name
+            attempt_args.previous_prompt_ids = tuple(item['prompt_id'] for item in receipt.get('previous_attempts', []))
+            attempt_args.dry_run = False
+            native_video.run(attempt_args, config, project, endpoint, 'cuda')
         record = verify(job, planned)
     except (Exception, KeyboardInterrupt) as error:
         state = read(job/'job.json') if (job/'job.json').exists() else {}
         status = state.get('status')
         receipt.update(status=status if status in {'failed', 'corrupt', 'uncertain'} else 'blocked',
-                       reason=str(error) or type(error).__name__, prompt_id=state.get('prompt_id'))
+                       reason=str(error) or type(error).__name__, prompt_id=state.get('prompt_id'),
+                       finished_epoch=time.time())
         native_video.write(path, receipt)
         raise
-    receipt.update(status='completed', job_sha256=digest(job/'job.json'), prompt_id=record['prompt_id'])
+    receipt.update(status='completed', job_sha256=digest(job/'job.json'), prompt_id=record['prompt_id'],
+                   finished_epoch=time.time())
     native_video.write(path, receipt)
     return job
 
@@ -249,8 +307,58 @@ def resources(job):
         return read(summary)
     if samples.exists():
         from app.resource_summary import summarize
-        return summarize(read(samples)['samples'])
+        receipt = read(samples)
+        return summarize(receipt['samples'], receipt.get('thresholds'))
     return None
+
+
+def attempt_report(attempt):
+    job = Path(attempt['job'])
+    native = read(job/'job.json') if (job/'job.json').exists() else {}
+    history = attempt.get('terminal_backend_history')
+    if history is None and (job/'history.json').exists():
+        history = read(job/'history.json')
+    threshold = native.get('spec', {}).get('cuda_telemetry', {}).get('limits', {}).get('max_temperature_c')
+    elapsed = native.get('execution_seconds')
+    if elapsed is None and history:
+        elapsed = execution_seconds(history, include_failures=True)
+    start, finish = attempt.get('started_epoch'), attempt.get('finished_epoch')
+    return {'number': attempt.get('attempt_number', 1), 'identity': job.name, 'job': str(job),
+            'status': attempt['status'], 'reason': attempt.get('reason') or native.get('error'),
+            'prompt_id': attempt.get('prompt_id') or native.get('prompt_id'),
+            'max_temperature_c': thermal_threshold(threshold if threshold is not None
+                                                   else attempt.get('max_temperature_c')),
+            'execution_seconds': elapsed,
+            'elapsed_wall_seconds': finish-start if start is not None and finish is not None else None,
+            'resources': resources(job)}
+
+
+def attempt_table(results):
+    def field(value, divisor=1):
+        return number(value/divisor if value is not None else None)
+
+    rows = []
+    for stage, result in results.items():
+        for attempt in result.get('attempts', []):
+            resource = attempt['resources'] or {}
+            peak = resource.get('sampled_peaks', {})
+            available = resource.get('minimum_available', {})
+            paging = resource.get('paging_growth_from_first_available_sample', {})
+            columns = [stage, attempt['number'], attempt['identity'], attempt['status'],
+                       attempt['reason'] or '—', attempt['prompt_id'] or '—',
+                       field(attempt['max_temperature_c']), field(peak.get('temperature_c')),
+                       field(peak.get('gpu_used_bytes'), 2**30), field(peak.get('container_memory_bytes'), 2**30),
+                       field(available.get('wsl_available_bytes'), 2**30),
+                       field(available.get('host.available_bytes'), 2**30),
+                       field(paging.get('wsl_swap_bytes'), 2**30),
+                       field(paging.get('host.pagefile_used_bytes'), 2**30),
+                       field(attempt['execution_seconds']), field(attempt['elapsed_wall_seconds'])]
+            rows.append('<tr>'+''.join(f'<td>{escape(str(value))}</td>' for value in columns)+'</tr>')
+    return ('<h2>Attempt history</h2><table><tr><th>Stage</th><th>Attempt</th><th>Job</th>'
+            '<th>Status</th><th>Reason</th><th>Prompt ID</th><th>Guard °C</th><th>Peak °C</th>'
+            '<th>Peak VRAM GiB</th><th>Peak container GiB</th><th>Min WSL available GiB</th>'
+            '<th>Min Windows available GiB</th><th>WSL swap growth GiB</th><th>Windows paging growth GiB</th>'
+            '<th>Backend seconds</th><th>Client elapsed seconds</th></tr>'+''.join(rows)+'</table>')
 
 
 def report_stage(stage, receipt, output):
@@ -329,6 +437,8 @@ def report(suite):
                 results[stage] = report_stage(stage, prior[stage], output)
             except (OSError, ValueError, KeyError) as error:
                 results[stage] = {**prior[stage], 'status': 'blocked', 'reason': str(error)}
+            results[stage]['attempts'] = [attempt_report(attempt) for attempt in
+                                          [*prior[stage].get('previous_attempts', []), prior[stage]]]
         else:
             selected = resolution or (prior.get('regional') or {}).get('plan', {}).get('selected_resolution')
             reason = blocked(stage, selected, prior) if stage in RES_STAGE or selected else 'Choose a practical resolution'
@@ -360,7 +470,7 @@ def report(suite):
         'Review repair geometry and differences alongside temporal scores because blur can suppress variation.</p>'
         '<table><tr><th>Stage</th><th>Canvas</th><th>Frames</th><th>Status</th><th>Raw MAE</th>'
         '<th>Poisson MAE</th><th>Backend seconds</th><th>Sampled VRAM GiB</th><th>Reason</th></tr>'
-        + ''.join(table) + '</table>' + ''.join(charts) + '</html>', encoding='utf-8')
+        + ''.join(table) + '</table>' + attempt_table(results) + ''.join(charts) + '</html>', encoding='utf-8')
     return output/'report.html'
 
 
@@ -380,6 +490,9 @@ def main():
             mode = command.add_mutually_exclusive_group()
             mode.add_argument('--reuse', type=Path)
             mode.add_argument('--resume', action='store_true')
+            mode.add_argument('--retry-failed', action='store_true')
+            command.add_argument('--max-temperature-c', type=thermal_threshold,
+                                 help='CUDA stop threshold, 83–85°C (default 83°C)')
     options = parser.parse_args()
     config = configuration_directory()
     settings = load_settings('pc-video', config_dir=config)
@@ -409,8 +522,9 @@ def main():
                 if options.action == 'plan':
                     print(json.dumps(planned, indent=2))
                 else:
+                    args.max_temperature_c = options.max_temperature_c
                     job = execute(options.stage, suite, project, args, planned, config,
-                                  settings.comfy_url, options.reuse, options.resume)
+                                  settings.comfy_url, options.reuse, options.resume, options.retry_failed)
                     print(job)
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         parser.exit(1, f'Phase 6E: {error}\n')

@@ -144,6 +144,7 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
     endpoint = 'http://127.0.0.1:1'
     if case == 'regional':
         import httpx
+        args.max_temperature_c = 85
         args.strategy, args.context_padding, args.conditioning_mask_expansion = 'regional', 32, 8
         args.dry_run = True
         plan = json.loads(native_video.run(args, ROOT/'config', project, endpoint, 'cuda'))
@@ -159,6 +160,8 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
         args.name = 'phase6c-stationary'
         args.dry_run = False
         baseline = native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
+        summary = json.loads((baseline/'resource-summary.json').read_text())
+        assert summary['thresholds']['max_temperature_c'] == 83
         args.name = 'phase6e-r256'
         suite = project/'suite'
         suite.mkdir()
@@ -181,6 +184,12 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
     assert json.loads((job/'job.json').read_text())['outside_mask_verified']
     assert native_video.run(args, ROOT/'config', project, endpoint, 'cuda') == job
     assert len(calls) == (case != 'empty')
+    state = json.loads((job/'job.json').read_text())
+    expected_temperature = 85 if case == 'regional' else 83
+    assert state['spec']['cuda_telemetry']['limits']['max_temperature_c'] == expected_temperature
+    if case != 'empty':
+        summary = json.loads((job/'resource-summary.json').read_text())
+        assert summary['thresholds']['max_temperature_c'] == expected_temperature
     indices = range(5) if case == 'empty' else (1, 3)
     assert all((job/'source'/f'{i:03d}.png').read_bytes() == (job/'generated'/f'{i:03d}.png').read_bytes()
                for i in indices)

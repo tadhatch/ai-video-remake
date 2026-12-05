@@ -6,6 +6,23 @@ from urllib.parse import urlsplit
 import httpx
 
 
+DEFAULT_MAX_TEMPERATURE_C = 83
+
+
+def thermal_threshold(value=None):
+    if value is None:
+        return DEFAULT_MAX_TEMPERATURE_C
+    if isinstance(value, bool):
+        raise ValueError('GPU temperature threshold must be between 83 and 85°C')
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError('GPU temperature threshold must be between 83 and 85°C') from error
+    if not DEFAULT_MAX_TEMPERATURE_C <= threshold <= 85:
+        raise ValueError('GPU temperature threshold must be between 83 and 85°C')
+    return threshold
+
+
 def loopback(url):
     parsed = urlsplit(url)
     if (parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', 'localhost', '::1'}

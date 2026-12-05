@@ -1,6 +1,8 @@
 """Command-line entry for the experimental native video adapter."""
 from pathlib import Path
 
+from .cuda_video import thermal_threshold
+
 
 def register(commands):
     parser = commands.add_parser('video-native', help='Run an isolated local Wan VACE clip job')
@@ -12,6 +14,7 @@ def register(commands):
     parser.add_argument('--cuda-telemetry')
     parser.add_argument('--cuda-min-available-mib', type=int)
     parser.add_argument('--cuda-max-paging-mib', type=int)
+    parser.add_argument('--max-temperature-c', type=thermal_threshold, help='CUDA stop threshold, 83–85°C (default 83°C)')
     parser.add_argument('--comfy-revision', required=True)
     parser.add_argument('--prompt', required=True)
     parser.add_argument('--mask-manifest', type=Path, help='Opt in to source-resolution masked restoration')
