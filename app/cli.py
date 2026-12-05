@@ -9,6 +9,8 @@ from pathlib import Path
 
 import yaml
 
+from . import video_cli
+
 from .config import configuration_directory, load_settings, projects_directory
 from .inpaint import analyze_source, completion_statistics, configured_cache, read_frame_provenance, repair_job
 from .jobs import create_project, extract_frame, generate, resolve_project
@@ -72,12 +74,15 @@ def main(argv=None):
         command.add_argument('--sampler')
         command.add_argument('--scheduler')
         command.add_argument('--timeout', type=float, default=1800)
+    video_cli.register(commands)
     args = vars(parser.parse_args(argv))
     try:
         command = args.pop('command')
         directory = configuration_directory(args.pop('config_dir'))
         settings_loader = partial(load_settings, args.pop('profile'), args.pop('model'), directory)
-        if command in ('validate-mask', 'analyze-mask', 'preview-mask', 'inpaint'):
+        if command in video_cli.COMMANDS:
+            result = video_cli.execute(command, args, directory)
+        elif command in ('validate-mask', 'analyze-mask', 'preview-mask', 'inpaint'):
             provider = load_provider(args.pop('provider'), directory)
             mask_path = args.pop('mask')
             cache_mode = args.pop('cache_mode') or 'use'

@@ -12,6 +12,11 @@ dist/
 projects/*
 !projects/.gitkeep
 .mask-cache/
+**/videos/*/manifest.sqlite3*
+**/videos/*/.writer.sqlite3*
+**/videos/*/frames/
+**/videos/*/masks/
+**/videos/*/report.html
 models/
 checkpoints/
 input/

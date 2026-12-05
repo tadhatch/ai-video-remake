@@ -433,3 +433,90 @@ ComfyUI reloaded the dedicated UNet under memory pressure. The minimum
 system-free reading reached 11% during dedicated inference, and swap rose
 by up to 7.4 GiB within a job. The comparison stopped at 384 pixels.
 CUDA was not tested.
+
+## Resumable video frame inventory
+
+Phase 3A uses local FFmpeg and FFprobe. Inventory, extraction, mask analysis,
+and planning run without a ComfyUI connection. The existing still-image
+commands and model defaults apply independently.
+
+```sh
+python scripts/video-acceptance.py --project pvrs --name phase3a-verified
+
+# Use an existing local video or the synthetic fixture created above.
+video=projects/pvrs/fixtures/phase3a/fixture.mkv
+masks=projects/pvrs/fixtures/phase3a/masks
+ai-video-remake probe-video "$video" --timestamps
+ai-video-remake video-init pvrs repair-video --source "$video"
+ai-video-remake video-extract pvrs repair-video --all --estimate
+ai-video-remake video-extract pvrs repair-video --frame 1
+ai-video-remake video-extract pvrs repair-video --frames 1 4
+ai-video-remake video-extract pvrs repair-video --times 0.04 0.18
+ai-video-remake video-analyze pvrs repair-video --masks "$masks"
+ai-video-remake video-status pvrs repair-video --frame 1
+ai-video-remake video-resume pvrs repair-video
+ai-video-remake video-plan pvrs repair-video --strategy regional --regional-min-edge 384
+open projects/pvrs/videos/repair-video/report.html
+```
+
+Omit `--source` from `video-init` to use the project's source. Extraction
+requires an explicit selection. `--all` decodes the entire stream. Frame
+indices are zero-based and both ranges are half-open. Timestamp ranges use
+source presentation time in seconds, which can start at an offset. Use
+`probe-video --timestamps` for short clips or inspect the SQLite inventory for
+long videos. Frame timing comes from FFprobe PTS or its best-effort timestamp
+when PTS is missing. The manifest stores integer ticks with the original
+stream time base. Source rotation, color, audio, and subtitle metadata stay
+with the inventory.
+
+Each video uses `projects/<project>/videos/<name>/manifest.sqlite3`. The
+schema version is stored in SQLite's `user_version`. A settings table holds
+source identity and stream metadata, the last resumable operation, and
+measured extraction counters. The frame table stores stable IDs, indices,
+PTS and duration, coded dimensions, extracted PNG paths and hashes, mask
+results and cache identities, coverage, independent extraction, analysis and
+repair states, and fields for future inference jobs and output paths. SQLite
+keeps per-frame updates atomic and supports indexed time and frame ranges
+without rewriting a large manifest. An independent writer lock prevents
+overlapping operations on one video.
+
+Inventory creation writes no images. Extraction publishes PNGs and timing
+sidecars incrementally. It preserves coded orientation and uses lossless
+PNG at the RGB(A) layout selected for decoding by FFmpeg. Sources with
+alpha retain it, and sources deeper than eight bits use 16-bit PNG where
+supported by FFmpeg. YUV sources are converted to RGB during decoding. The
+original video remains the reference for its native color representation,
+container metadata, and other streams. Extraction currently requires stable
+coded dimensions within the selected video stream. The still-image inference
+path currently accepts eight-bit PNGs.
+
+Manual masks use names such as `frame-000000001.png` in the supplied mask
+directory. Analysis lazily extracts selected frames. A valid empty mask marks
+a successful analysis and a skipped repair. The extracted frame remains in
+the timeline for future assembly. Missing or invalid masks, provider failures,
+and review-required results have separate states. `video-status --frame`
+shows the mask receipt and cache key. `--no-cache` bypasses the shared cache
+for new acquisitions. `--refresh-cache` explicitly reacquires masks.
+
+`video-resume` repeats the most recent extraction or analysis selection after
+checking the source hash. It validates saved PNGs against their stored hashes,
+recovers missing or corrupt files, and reuses completed mask analyses when
+the provider inputs and stored snapshots still validate. Failed analyses can
+be retried individually with `video-analyze --frame`. An interrupted refresh
+retains the frames already refreshed in that operation. Recovery does not
+delete old snapshots or source media.
+
+`video-plan` regenerates a self-contained `report.html` with a timeline,
+status counts, sampled frame and mask thumbnails, and unresolved records.
+The planner estimates requests and inference pixels from approved masks.
+For a rough time estimate, pass `--benchmark` with an existing local
+`benchmark.yaml` from a comparable backend and geometry. The estimate scales
+the median warm wall time per inference pixel. It is sensitive to queue and
+model overhead. Storage estimates use a raw RGB(A) proxy before extraction
+and observed compression after extraction. Reports distinguish recorded PNG
+sizes, observed active masks, and available storage from these estimates.
+
+Sparse selections decode from the start of the stream to preserve index
+mapping. PNG compression and source decode speed depend on the clip. Preview
+sampling does not limit inventory size. Frame extraction, mask analysis and
+planning in this phase do not perform video reassembly.

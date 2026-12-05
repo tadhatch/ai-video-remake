@@ -1,0 +1,152 @@
+"""Video frame inventory commands for the existing application CLI."""
+import json
+import sys
+import uuid
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+
+import yaml
+
+from .config import projects_directory
+from .jobs import resolve_project
+from .masks import load_provider
+from .regions import DimensionLimits, RepairOptions
+from .video_manifest import Manifest, create_manifest, video_directory
+from .video_media import check_stamp, frame_inventory, probe_video
+from .video_report import report
+from .video_work import analyze, benchmark_rate, extract, frame_status, storage, workload
+
+COMMANDS = ('probe-video', 'video-init', 'video-extract', 'video-analyze',
+            'video-status', 'video-resume', 'video-plan')
+
+
+def register(commands):
+    probe = commands.add_parser('probe-video', help='Inspect local video and stream metadata')
+    probe.add_argument('source', type=Path)
+    probe.add_argument('--timestamps', action='store_true', help='Include decoded frame timestamps')
+    for name in COMMANDS[1:]:
+        command = commands.add_parser(name)
+        command.add_argument('project')
+        command.add_argument('name', help='Video manifest name within the project')
+        if name == 'video-init':
+            command.add_argument('--source', type=Path, help='Defaults to the project source')
+        if name in ('video-extract', 'video-analyze', 'video-status'):
+            selection = command.add_mutually_exclusive_group(required=name == 'video-extract')
+            selection.add_argument('--frame', type=int, help='Zero-based frame index')
+            selection.add_argument('--frames', nargs=2, type=int, metavar=('START', 'END'))
+            selection.add_argument('--times', nargs=2, metavar=('START', 'END'),
+                                   help='Half-open source PTS range in seconds')
+            selection.add_argument('--all', action='store_true')
+        if name == 'video-extract':
+            command.add_argument('--estimate', action='store_true', help='Print storage estimate without writing')
+        if name == 'video-analyze':
+            command.add_argument('--provider')
+            command.add_argument('--masks', type=Path, help='Directory containing frame-000000000.png masks')
+            cache = command.add_mutually_exclusive_group()
+            cache.add_argument('--no-cache', dest='cache_mode', action='store_const', const='bypass')
+            cache.add_argument('--refresh-cache', dest='cache_mode', action='store_const', const='refresh')
+        if name == 'video-plan':
+            command.add_argument('--strategy', choices=('full-frame', 'regional'))
+            for option in ('context-padding', 'group-gap', 'regional-min-edge', 'width', 'height'):
+                command.add_argument(f'--{option}', type=int)
+            command.add_argument('--benchmark', type=Path, help='Optional local benchmark.yaml for timing estimates')
+
+
+def select(args):
+    if args.get('frame') is not None:
+        if args['frame'] < 0:
+            raise ValueError('Frame index must be nonnegative')
+        return {'kind': 'frame', 'start': args['frame']}
+    if args.get('frames') is not None:
+        start, end = args['frames']
+        if start < 0 or end <= start:
+            raise ValueError('Use a nonempty, nonnegative frame-index range')
+        return {'kind': 'frames', 'start': start, 'end': end}
+    if args.get('times') is not None:
+        start, end = map(Fraction, args['times'])
+        if end <= start:
+            raise ValueError('Use an increasing timestamp range')
+        return {'kind': 'times', 'start': str(start), 'end': str(end)}
+    return {'kind': 'all'}
+
+
+def configured_options(config):
+    settings = config / 'inpainting.yaml'
+    return RepairOptions(**(yaml.safe_load(settings.read_text()) if settings.is_file() else {}))
+
+
+def perform(manifest, projects, config, operation, *, resume=False):
+    selection = operation['selection']
+    with manifest.writer():
+        source, stamp = manifest.verify_source()
+        if not next(manifest.rows(selection), None):
+            raise ValueError('No frames match the selected range')
+        if not resume:
+            manifest.set_setting('last_operation', operation)
+        print(f'Extraction storage estimate {json.dumps(storage(manifest, selection))}', file=sys.stderr, flush=True)
+        result = {'extraction': extract(manifest, source, stamp, selection)}
+        if operation['action'] == 'video-analyze':
+            provider = load_provider(operation['provider'], config)
+            mask_dir = Path(operation['masks']) if operation['masks'] else None
+            mode = operation['cache_mode']
+            result['analysis'] = analyze(manifest, selection, provider, mask_dir, projects, mode,
+                                         configured_options(config).cache_enabled, operation['id'])
+        check_stamp(source, stamp)
+        return result
+
+
+def execute(command, args, config):
+    if command == 'probe-video':
+        path = args['source'].expanduser().resolve(strict=True)
+        metadata, stamp = probe_video(path)
+        if args['timestamps']:
+            metadata['frames'] = [{'frame_index': i, 'pts': pts, 'pts_origin': origin,
+                                   'duration_ticks': duration, 'dimensions': size}
+                                  for i, pts, origin, duration, size in frame_inventory(path, metadata['video'])]
+            check_stamp(path, stamp)
+        return json.dumps(metadata, indent=2)
+    projects = projects_directory()
+    directory = video_directory(projects, args['project'], args['name'])
+    if command == 'video-init':
+        source = args['source']
+        if source is None:
+            project = resolve_project(projects, args['project'])
+            source = Path(yaml.safe_load((project / 'project.yaml').read_text())['source'])
+        return create_manifest(directory, source)
+    with Manifest.open(directory) as manifest:
+        selection = select(args)
+        if command == 'video-resume':
+            last = manifest.setting('last_operation')
+            if last is None:
+                raise ValueError('No extraction or analysis operation to resume')
+            return json.dumps(perform(manifest, projects, config, last, resume=True), indent=2)
+        if command in ('video-extract', 'video-analyze'):
+            if args.get('estimate'):
+                return json.dumps(storage(manifest, selection), indent=2)
+            masks = args.get('masks')
+            operation = {'id': uuid.uuid4().hex, 'action': command, 'selection': selection,
+                         'provider': args.get('provider'),
+                         'masks': str(masks.expanduser().resolve(strict=True)) if masks else None,
+                         'cache_mode': args.get('cache_mode') or 'use'}
+            return json.dumps(perform(manifest, projects, config, operation), indent=2)
+        with manifest.db:
+            manifest.db.execute('BEGIN')
+            if command == 'video-plan':
+                options = configured_options(config)
+                overrides = {key: args[key] for key in ('strategy', 'context_padding', 'group_gap', 'regional_min_edge')
+                             if args.get(key) is not None}
+                benchmark = benchmark_rate(args['benchmark']) if args['benchmark'] else None
+                dimensions = tuple(args[axis] if args[axis] is not None else 512 for axis in ('width', 'height'))
+                summary = workload(manifest, replace(options, **overrides), dimensions, DimensionLimits(), benchmark)
+                summary['report'] = str(report(manifest, summary))
+                return json.dumps(summary, indent=2)
+            summary = frame_status(manifest)
+            if selection['kind'] != 'all':
+                base = manifest.time_base
+                summary['selected_frames'] = [
+                    {**dict(row), 'time_base': [base.numerator, base.denominator],
+                     **{key: json.loads(row[key]) if row[key] is not None else None
+                        for key in ('mask_result', 'mask_cache', 'inference_jobs')}}
+                    for row in manifest.rows(selection)]
+        return json.dumps(summary, indent=2)
