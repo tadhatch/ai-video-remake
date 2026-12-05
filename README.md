@@ -49,10 +49,10 @@ Projects default to the ignored `projects/` directory. Set `AI_PROJECTS_DIR` to 
 
 Use Docker Desktop with the WSL2 backend and NVIDIA GPU passthrough; see [Docker GPU support](https://docs.docker.com/compose/how-tos/gpu-support/). Run the client and ffmpeg in WSL2 for consistent paths. This Docker scaffold is for NVIDIA only.
 
-Create external model, input, output, and original-media directories and set the four Docker path variables in `.env` (use paths visible to Docker). The model directory is the full ComfyUI models tree, including `checkpoints/`, `vae/`, etc. Then, from the repository root:
+Create external model, input, output, and original-media directories and copy `docker/comfyui-nvidia/.env.example` to `docker/comfyui-nvidia/.env` and set its four Docker path variables (use paths visible to Docker). The model directory is the full ComfyUI models tree, including `checkpoints/`, `vae/`, etc. Then, from the repository root:
 
 ```sh
-docker compose --env-file .env -f docker/comfyui-nvidia/compose.yaml up --build -d
+docker compose --env-file docker/comfyui-nvidia/.env -f docker/comfyui-nvidia/compose.yaml up --build -d
 ```
 
 The container publishes only `127.0.0.1:8188`, mounts model weights and original media read-only, and persists input/output in the configured external directories. The backend uses low-VRAM mode. The Dockerfile pins ComfyUI v0.3.50 and a CUDA 12.6/PyTorch 2.7.1 base for the Turing GPU; its build and GPU execution still require validation on the Windows machine. It does not install Wan custom nodes or weights.

@@ -2,6 +2,7 @@
 !Dockerfile
 !requirements.txt
 !constraints.txt
+!torch-cu126.txt
 !cuda_probe.py
 !launch.py
 !verify_models.py

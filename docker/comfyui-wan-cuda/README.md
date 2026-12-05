@@ -12,6 +12,20 @@ and driver 621.47. WSL has a 40 GB memory limit and 16 GB swap on the 64 GiB Win
 host. GPU passthrough was verified on the workstation. The intended image and
 FP16 operators still require the checks below.
 
+## Which environment file to edit
+
+| File | Used by | Settings |
+|---|---|---|
+| Repository root `.env` | The Python application | `AI_PROFILE=pc-video`, optional `COMFY_URL` and `AI_PROJECTS_DIR` |
+| `docker/comfyui-nvidia/.env` | Original NVIDIA Compose deployment, when passed via `--env-file` | Model, input, output and `SOURCE_MEDIA_DIR` mounts |
+| `docker/comfyui-wan-cuda/.env` | Dedicated Wan Compose deployment, when passed via `--env-file` | Model, input, output and state mounts, plus `COMFY_MEMORY_LIMIT` |
+
+The dedicated workflow stages selected frames through the local API. Source
+media stays at the WSL path supplied to the application's `--source` flag.
+The original deployment's `SOURCE_MEDIA_DIR` mount applies only to that stack.
+Use the explicit Compose file and environment arguments below so the root
+application settings cannot select the wrong stack.
+
 ## Ubuntu Bash — install and build
 
 Run as the regular Ubuntu user. Use the repository URL or a local copy of the
@@ -34,36 +48,45 @@ python3.12 -m venv .venv
 
 ```bash
 repo="$PWD"
-wan_data="$HOME/wan-vace"
-mkdir -p "$wan_data"/{models/{diffusion_models,text_encoders,vae},input,output,state}
+wan_data="$HOME/ai-video-data"
+mkdir -p "$wan_data"/{models/{diffusion_models,text_encoders,vae},input,output,comfy-state}
 cd "$repo/docker/comfyui-wan-cuda"
-cp -n .env.example .env
+if [ ! -e .env ]; then
+  sed "s|/replace/wan-cuda|$wan_data|g; s|/state$|/comfy-state|; s/^COMFY_MEMORY_LIMIT=$/COMFY_MEMORY_LIMIT=32g/" .env.example > .env
+fi
 ```
 
-For Rasputin, create the local environment file from the template. The
-28 GiB container cap leaves nominal room below the 40 GB WSL limit. Check
-actual headroom before building with `free -h` and
-`df -h "$HOME" /var/lib/docker`. For an existing configuration, review the
-current file and apply these values as needed.
+For Rasputin, the example uses a 32 GiB container cap and
+`/home/tad/ai-video-data/comfy-state`. Keep the paths in an existing local
+`.env`. Confirm the configured directories exist and review `free -h` and
+`df -h "$HOME" /var/lib/docker` before building.
+
+Run the metadata-only dependency resolution from this directory. It resolves
+for the image's Linux x86_64 and CPython 3.12.12 target and excludes source
+builds. It does not install the CUDA wheels or fetch model checkpoints.
 
 ```bash
-sed -i "s|/replace/wan-cuda|$wan_data|g; s/^COMFY_MEMORY_LIMIT=$/COMFY_MEMORY_LIMIT=28g/" .env
+"$repo/.venv/bin/python" -m pip install uv==0.11.28
+PATH="$repo/.venv/bin:$PATH" bash preflight-deps.sh
+docker compose --env-file .env -f compose.yaml config --quiet
+docker compose --env-file .env -f compose.yaml build comfyui
+docker compose --env-file .env -f compose.yaml run --rm --no-deps comfyui nvidia-smi
+docker compose --env-file .env -f compose.yaml run --rm --no-deps comfyui python /opt/deployment/cuda_probe.py
+docker compose --env-file .env -f compose.yaml run --rm --no-deps comfyui cat /opt/deployment/resolved-environment.txt
 ```
 
-```bash
-docker compose config --quiet
-docker compose build comfyui
-docker compose run --rm --no-deps comfyui nvidia-smi
-docker compose run --rm --no-deps comfyui python /opt/deployment/cuda_probe.py
-docker compose run --rm --no-deps comfyui cat /opt/deployment/resolved-environment.txt
-```
+The pinned ComfyUI revision imports TorchAudio during startup through
+`comfy.sd`, including its shared audio VAE and Gemma modules. The Wan VACE
+graph itself does not use audio nodes. The CUDA 12.6 index has no TorchAudio
+2.14 wheel, so the Dockerfile installs the three matching wheels in a single
+resolution with the application requirements.
 
-The intended image still pins Python 3.12.12, PyTorch 2.14.0 CUDA 12.6 and
-ComfyUI `fbed745c8d7d62573b099cd61fe51cb64b9b807e`. The probe requires the
+The image pins Python 3.12.12 and the matching CUDA 12.6 wheels for
+Torch 2.11.0, TorchVision 0.26.0 and TorchAudio 2.11.0. ComfyUI remains at `fbed745c8d7d62573b099cd61fe51cb64b9b807e`. The probe requires the
 actual RTX 2070 Super, a wheel with `sm_75`, and finite FP16 results from
 CUDA matmul, Conv3D and SDPA. The stock workflow uses the CPU text encoder.
 These checks do not establish that the complete VACE graph fits in 8 GiB.
-[PyTorch CUDA release matrix](https://github.com/pytorch/pytorch/blob/main/RELEASE.md)
+[PyTorch 2.11 CUDA release matrix](https://github.com/pytorch/pytorch/blob/v2.11.0/RELEASE.md)
 
 Stop here for the deployment handoff. The probes exercise CUDA without
 checkpoints or native video inference.
@@ -112,7 +135,7 @@ following path assumes the Ubuntu registration is named `Ubuntu`. Replace
 `C:` if the WSL virtual disk resides on another Windows drive.
 
 ```powershell
-& '\\wsl.localhost\Ubuntu\home\tad\ai-video-remake\docker\comfyui-wan-cuda\windows-memory.ps1' -Output '\\wsl.localhost\Ubuntu\home\tad\wan-vace\state\windows-memory.json' -WslStorageDrive 'C:'
+& '\\wsl.localhost\Ubuntu\home\tad\ai-video-remake\docker\comfyui-wan-cuda\windows-memory.ps1' -Output '\\wsl.localhost\Ubuntu\home\tad\ai-video-data\comfy-state\windows-memory.json' -WslStorageDrive 'C:'
 ```
 
 ## Ubuntu Bash — reproduce the five-frame workload
