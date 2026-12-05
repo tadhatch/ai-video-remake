@@ -131,7 +131,8 @@ def main(argv=None):
         print(result)
         return 0
     except KeyboardInterrupt:
-        if command not in (*video_cli.REPAIR_COMMANDS, *video_cli.video_assembly_cli.COMMANDS):
+        if command not in (*video_cli.REPAIR_COMMANDS, *video_cli.video_assembly_cli.COMMANDS,
+                           *video_cli.video_temporal_cli.COMMANDS):
             raise
         print('Interrupted. Saved work is available for resumption.', file=sys.stderr)
         return 130

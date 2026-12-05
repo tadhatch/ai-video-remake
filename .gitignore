@@ -19,6 +19,7 @@ projects/*
 **/videos/*/report.html
 **/videos/*/assemblies/
 **/videos/*/playback.html
+**/videos/*/temporal/
 models/
 checkpoints/
 input/

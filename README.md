@@ -680,3 +680,72 @@ without an inference backend:
 ```sh
 python scripts/video-assembly-acceptance.py --project pvrs
 ```
+
+## Temporal quality diagnostics
+
+Phase 4A measures consecutive-frame changes against the original decoded
+sequence or undamaged ground truth. Install the optional CPU OpenCV tools
+in the local environment.
+
+```sh
+python -m pip install -e '.[temporal]'
+
+ai-video-remake video-temporal-analyze pvrs phase3b-motion \
+  --ground-truth projects/pvrs/fixtures/phase3b-motion/reference
+ai-video-remake video-temporal-analyze pvrs phase3b-vfr
+ai-video-remake video-temporal-status pvrs phase3b-motion
+ai-video-remake video-temporal-report pvrs phase3b-motion
+
+python scripts/temporal-acceptance.py --project pvrs \
+  --seconds 4 --fps 12 --width 320 --height 192
+```
+
+Analysis verifies the published FFV1 master and its approved input hashes,
+then reads consecutive original PNGs and decoded master frames. Use
+`--master` for a different published lossless assembly. A ground-truth
+directory must contain matching frame-ID PNGs. The optional control fixture
+keeps the original, undamaged reference, and simulated repair sequences
+separate. It combines camera motion, static textured scenery, gradual light
+changes, persistent and intermittent damage, and a deliberate scene cut.
+It estimates and submits zero inference requests. Use a new fixture
+`--name` when changing its dimensions, duration, or frame rate.
+
+Each pair retains its original PTS and exact rational interval, including
+variable frame timing. The report separates observed frame changes from
+changes in output error relative to the reference. It measures RGB
+differences in whole frames, mask unions and boundary bands, Lab chroma
+and luminance, and changes in luminance-gradient magnitude. With ground
+truth it also shows masked spatial error for each frame. This helps
+distinguish a poor individual reconstruction from a change between
+adjacent reconstructions. A raw frame difference can reflect motion or
+lighting even when the repair-specific residual is zero.
+
+Dense Farneback flow is calculated in both directions on the reference
+frames. A backward remap compares previous pixels in the current frame's
+coordinates. The reliability checks exclude out-of-view pixels,
+inconsistent vectors, low-texture neighborhoods, and photometric outliers.
+Internal occlusions and other tracking failures can look alike under these
+checks. The analyzer displays both raw and compensated scores, and ranks
+by the raw result when too few local pixels pass. Use `--analysis-edge` to
+cap the longest analysis dimension, `--no-flow` for the raw path, and
+`--min-motion-confidence` to adjust the coverage threshold. Analysis uses
+8-bit RGB samples. The edge metric is a gradient proxy for geometry.
+
+Scene cuts require both a global RGB histogram change and a spatial
+change. Use `--cut-histogram` and `--cut-rgb` to tune this heuristic for
+specific footage. Cuts break continuity comparisons. The ranking is a
+triage score in diagnostic units, and rate-adjusted values are reported
+separately from transition amplitude. A score against an already damaged
+original measures the effect of the repair, which can include intentional
+reconstruction. A score against ground truth measures reconstruction
+error relative to the undamaged change.
+
+The reports live at
+`projects/pvrs/videos/<name>/temporal/<diagnostic-name>/report.html`. Use
+`--diagnostic-name` to retain separate runs with different settings.
+The offline reports include raw and motion-compensated timelines, local
+motion confidence, ranked transitions, and seek controls tied to source
+PTS. They link the existing verified playback videos. The lossless
+assemblies, original frames, repaired PNGs, and earlier reports remain
+untouched. Optical flow is only used to align measurements; it does not
+alter any video output.

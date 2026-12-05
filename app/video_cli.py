@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from . import video_assembly_cli
+from . import video_assembly_cli, video_temporal_cli
 
 from .config import load_settings, projects_directory
 from .jobs import resolve_project
@@ -23,7 +23,7 @@ COMMANDS = ('probe-video', 'video-init', 'video-extract', 'video-analyze',
             'video-status', 'video-resume', 'video-plan', 'video-repair-plan', 'video-repair',
             'video-repair-resume', 'video-repair-retry', 'video-repair-status', 'video-validate-outputs')
 REPAIR_COMMANDS = COMMANDS[7:]
-COMMANDS += video_assembly_cli.COMMANDS
+COMMANDS += video_assembly_cli.COMMANDS + video_temporal_cli.COMMANDS
 
 
 def register(commands):
@@ -31,8 +31,9 @@ def register(commands):
     probe.add_argument('source', type=Path)
     probe.add_argument('--timestamps', action='store_true', help='Include decoded frame timestamps')
     video_assembly_cli.register(commands)
+    video_temporal_cli.register(commands)
     for name in COMMANDS[1:]:
-        if name in video_assembly_cli.COMMANDS:
+        if name in (*video_assembly_cli.COMMANDS, *video_temporal_cli.COMMANDS):
             continue
         command = commands.add_parser(name)
         command.add_argument('project')
@@ -208,6 +209,8 @@ def execute(command, args, config, *, profile=None, model=None):
             source = Path(yaml.safe_load((project / 'project.yaml').read_text())['source'])
         return create_manifest(directory, source)
     with Manifest.open(directory) as manifest:
+        if command in video_temporal_cli.COMMANDS:
+            return json.dumps(video_temporal_cli.execute(manifest, command, args), indent=2)
         if command in video_assembly_cli.COMMANDS:
             return json.dumps(video_assembly_cli.execute(manifest, command, args, config), indent=2)
         if command in REPAIR_COMMANDS:
