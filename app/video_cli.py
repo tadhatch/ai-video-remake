@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from .config import projects_directory
+from .config import load_settings, projects_directory
 from .jobs import resolve_project
 from .masks import load_provider
 from .regions import DimensionLimits, RepairOptions
@@ -18,7 +18,9 @@ from .video_report import report
 from .video_work import analyze, benchmark_rate, extract, frame_status, storage, workload
 
 COMMANDS = ('probe-video', 'video-init', 'video-extract', 'video-analyze',
-            'video-status', 'video-resume', 'video-plan')
+            'video-status', 'video-resume', 'video-plan', 'video-repair-plan', 'video-repair',
+            'video-repair-resume', 'video-repair-retry', 'video-repair-status', 'video-validate-outputs')
+REPAIR_COMMANDS = COMMANDS[7:]
 
 
 def register(commands):
@@ -31,7 +33,7 @@ def register(commands):
         command.add_argument('name', help='Video manifest name within the project')
         if name == 'video-init':
             command.add_argument('--source', type=Path, help='Defaults to the project source')
-        if name in ('video-extract', 'video-analyze', 'video-status'):
+        if name in ('video-extract', 'video-analyze', 'video-status', *REPAIR_COMMANDS):
             selection = command.add_mutually_exclusive_group(required=name == 'video-extract')
             selection.add_argument('--frame', type=int, help='Zero-based frame index')
             selection.add_argument('--frames', nargs=2, type=int, metavar=('START', 'END'))
@@ -51,6 +53,24 @@ def register(commands):
             for option in ('context-padding', 'group-gap', 'regional-min-edge', 'width', 'height'):
                 command.add_argument(f'--{option}', type=int)
             command.add_argument('--benchmark', type=Path, help='Optional local benchmark.yaml for timing estimates')
+        if name in ('video-repair-plan', 'video-repair', 'video-repair-resume', 'video-repair-retry'):
+            command.add_argument('--limit', type=int, help='Maximum eligible frames attempted in this execution')
+        if name in ('video-repair-plan', 'video-repair', 'video-repair-retry'):
+            command.add_argument('--prompt')
+            command.add_argument('--strategy', choices=('full-frame', 'regional'))
+            for field in ('width', 'height', 'steps', 'seed', 'context-padding', 'group-gap',
+                          'regional-min-edge', 'feather-radius'):
+                command.add_argument(f'--{field}', type=int)
+            for field in ('strength', 'cfg', 'timeout'):
+                command.add_argument(f'--{field}', type=float)
+            for field in ('sampler', 'scheduler', 'negative-prompt'):
+                command.add_argument(f'--{field}')
+        if name == 'video-repair':
+            command.add_argument('--dry-run', action='store_true')
+        if name in ('video-repair-plan', 'video-repair-retry'):
+            command.add_argument('--replace-stale', action='store_true')
+            command.add_argument('--retry-uncertain', action='store_true',
+                                 help='Retry an uncertain job after confirming the backend is idle')
 
 
 def select(args):
@@ -96,7 +116,74 @@ def perform(manifest, projects, config, operation, *, resume=False):
         return result
 
 
-def execute(command, args, config):
+def execute_repair(manifest, command, args, config, profile, model):
+    from .video_repair import GENERATION_FLAGS, inspect, plan_repairs, repair_spec, run_repairs
+    selection = select(args)
+    if command in ('video-repair-status', 'video-validate-outputs'):
+        if command == 'video-repair-status':
+            return plan_repairs(manifest, selection, details=selection['kind'] != 'all')[0]
+        with manifest.writer():
+            manifest.verify_source()
+            result = {'verified_repaired': 0, 'verified_skipped': 0, 'invalid': []}
+            for row in manifest.rows(selection):
+                if row['repair_status'] not in ('completed', 'skipped', 'corrupt'):
+                    continue
+                state, message = inspect(manifest, row)
+                if state in ('completed', 'skipped'):
+                    key = 'verified_repaired' if state == 'completed' else 'verified_skipped'
+                    result[key] += 1
+                else:
+                    result['invalid'].append({'frame_index': row['frame_index'], 'error': message})
+                    if row['repair_status'] == 'completed':
+                        manifest.update(row['frame_index'], repair_status='corrupt', repair_error=message)
+            return result
+    last = manifest.setting('last_repair')
+    saved = (last or {}).get('settings', {})
+    prior = saved.get('parameters', {})
+    resume = command == 'video-repair-resume'
+    if resume and not last:
+        raise ValueError('There is no video repair operation to resume')
+    use_saved = resume or (command == 'video-repair-retry' and last is not None
+                           and model is None and profile is None)
+    runtime = load_settings(profile or (saved['profile'] if use_saved else None),
+                            model or (saved['model'] if use_saved else 'sdxl-photo-inpaint'),
+                            config, inpainting=True)
+    base = RepairOptions(**saved['options']) if use_saved else configured_options(config)
+    option_names = ('strategy', 'context_padding', 'group_gap', 'regional_min_edge', 'feather_radius')
+    options = replace(base, **{key: args[key] for key in option_names if args.get(key) is not None})
+    params = {key: args[key] if args.get(key) is not None else prior[key] for key in GENERATION_FLAGS
+              if args.get(key) is not None or (use_saved and key in prior)}
+    prompt = args.get('prompt') or (prior.get('prompt') if use_saved else None)
+    seed = args.get('seed') if args.get('seed') is not None else (prior['seed'] if use_saved else 0)
+    timeout = args.get('timeout') if args.get('timeout') is not None else (saved['timeout'] if use_saved else 1800)
+    spec = repair_spec(runtime, options, prompt, seed, timeout, params)
+    if resume and (spec.key != last['key'] or profile or model):
+        raise ValueError('Saved repair settings no longer match. Start a new repair plan with explicit settings.')
+    limit = args.get('limit') if args.get('limit') is not None else (last['limit'] if resume else None)
+    if limit is not None and limit <= 0:
+        raise ValueError('Frame limit must be positive')
+    selection = last['selection'] if resume and selection['kind'] == 'all' and not args.get('all') else selection
+    # Uncertain jobs require consent on each retry invocation, including after an interruption.
+    flags = {'retry': command == 'video-repair-retry',
+             'replace_stale': bool(args.get('replace_stale')), 'retry_uncertain': bool(args.get('retry_uncertain'))}
+    if command == 'video-repair-plan' or args.get('dry_run'):
+        manifest.verify_source()
+        return plan_repairs(manifest, selection, spec, limit=limit, **flags)[0]
+    operation = {'selection': selection, 'limit': limit, 'settings': spec.settings, 'key': spec.key, **flags}
+    with manifest.writer():
+        if not resume:
+            manifest.set_setting('last_repair', operation)
+        result = run_repairs(manifest, args['project'], spec, operation)
+        result['report'] = str(report(manifest, result_for_report(manifest, spec)))
+        return result
+
+
+def result_for_report(manifest, spec):
+    dimensions = spec.parameters['width'], spec.parameters['height']
+    return workload(manifest, spec.options, dimensions, DimensionLimits(**spec.runtime.model.get('inference_dimensions', {})))
+
+
+def execute(command, args, config, *, profile=None, model=None):
     if command == 'probe-video':
         path = args['source'].expanduser().resolve(strict=True)
         metadata, stamp = probe_video(path)
@@ -115,6 +202,8 @@ def execute(command, args, config):
             source = Path(yaml.safe_load((project / 'project.yaml').read_text())['source'])
         return create_manifest(directory, source)
     with Manifest.open(directory) as manifest:
+        if command in REPAIR_COMMANDS:
+            return json.dumps(execute_repair(manifest, command, args, config, profile, model), indent=2)
         selection = select(args)
         if command == 'video-resume':
             last = manifest.setting('last_operation')

@@ -13,7 +13,7 @@ from app import inpaint, video_work
 from app.cli import main
 from app.jobs import write_yaml
 from app.masks import ManualMaskProvider
-from app.video_manifest import Manifest
+from app.video_manifest import Manifest, SCHEMA
 from app.video_media import digest, selection_expression
 
 TOOLS = shutil.which('ffmpeg') and shutil.which('ffprobe')
@@ -68,7 +68,7 @@ def test_video_probe_exact_timestamps_and_lossless_extraction(project, vfr, audi
     assert probe['video']['pix_fmt'] == 'bgr0'
     with Manifest.open(location) as inventory:
         assert all(row['frame_path'] is None for row in inventory.rows())
-        assert inventory.db.execute('PRAGMA user_version').fetchone()[0] == 1
+        assert inventory.db.execute('PRAGMA user_version').fetchone()[0] == SCHEMA
 
     estimate = cli('video-extract', 'pvrs', 'fixture', '--all', '--estimate')
     assert estimate['raw_rgb_reference_bytes'] == 6 * size[0] * size[1] * 3

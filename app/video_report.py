@@ -5,10 +5,14 @@ from html import escape
 from io import BytesIO
 import json
 
+import yaml
 from PIL import Image
 
+from .comfy import execution_seconds
 from .masks import mask_preview
 from .video_manifest import atomic_bytes
+from .video_repair import project_file
+from .video_media import digest
 from .video_work import valid_frame, valid_snapshot
 
 COLORS = {'pending': '#677483', 'valid': '#3778b9', 'empty': '#358b66', 'review_required': '#ac782b',
@@ -22,6 +26,9 @@ article,details{padding:12px;border:1px solid #414b56;border-radius:6px;margin:1
 .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:12px 0}
 .metric{background:#1f2731;padding:12px;border-radius:6px} .metric strong{display:block;font-size:1.4rem}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:6px} .timeline{display:flex;height:65px;gap:2px}
+.comparison{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:9px}
+.contact{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+.contact figure{background:#232c38;padding:6px;border-radius:5px}
 .bin{flex:1;display:flex;flex-direction:column-reverse;min-width:0}
 .legend span{display:inline-block;margin:6px 12px 6px 0}.dot{display:inline-block;width:12px;height:12px;margin-right:4px}
 """
@@ -71,24 +78,103 @@ def example_rows(manifest):
                          'ORDER BY frame_index LIMIT 1', (state,)).fetchone()
         if row is not None:
             frames.append(row)
+    for order in ('ASC', 'DESC'):
+        row = db.execute(f"SELECT * FROM frames WHERE repair_status='completed' "
+                         f"ORDER BY frame_index {order} LIMIT 1").fetchone()
+        if row is not None:
+            frames.append(row)
     return sorted({row['frame_index']: row for row in frames}.values(), key=lambda row: row['frame_index'])
 
 
 def frame_card(manifest, row):
     frame_label = escape(row['frame_id'])
-    header = f'<h3>{frame_label}</h3><p>PTS {row["pts"]} · {escape(row["analysis_status"])}</p>'
+    timestamp = float(row['pts'] * manifest.time_base)
+    header = (f'<h3>{frame_label}</h3><p>PTS {row["pts"]} ({timestamp:.3f} s) · {escape(row["analysis_status"])}'
+              f' · {escape(row["repair_status"])}</p>')
+    detail = ''
     try:
         if not valid_frame(manifest, row) or (row['mask_path'] and not valid_snapshot(manifest, row)):
             raise OSError('Artifact failed hash validation')
         with Image.open(manifest.artifact(row['frame_path'])) as image:
             source = image.convert('RGB')
         thumbnails = thumbnail(source.copy(), 'Extracted frame')
+        mask = None
         if row['mask_path']:
-            with Image.open(manifest.artifact(row['mask_path'])) as mask:
-                thumbnails += thumbnail(mask_preview(source, mask.convert('L')), 'Mask overlay')
-    except OSError:
+            with Image.open(manifest.artifact(row['mask_path'])) as image:
+                mask = image.convert('L')
+            thumbnails += thumbnail(mask_preview(source, mask), 'Mask overlay')
+        if row['repair_status'] == 'completed' and row['output_path']:
+            output = project_file(manifest, row['output_path'])
+            if digest(output) != row['output_sha256']:
+                raise OSError('Repaired output hash changed')
+            with Image.open(output) as image:
+                repaired = image.convert('RGB')
+            thumbnails += thumbnail(repaired.copy(), 'Verified repair')
+            box = mask.getbbox() if mask else None
+            if box:
+                left, top, right, bottom = box
+                crop = (max(0, left-12), max(0, top-12), min(source.width, right+12), min(source.height, bottom+12))
+                size = (2*(crop[2]-crop[0]), 2*(crop[3]-crop[1]))
+                for image, label in ((source, 'Before · 2× crop'), (repaired, 'After · 2× crop')):
+                    thumbnails += thumbnail(image.crop(crop).resize(size, Image.Resampling.NEAREST), label)
+            attempt = manifest.db.execute('SELECT * FROM repair_attempts WHERE id=?',
+                                          (row['repair_attempt_id'],)).fetchone()
+            if attempt:
+                elapsed = attempt['elapsed_seconds']
+                timing = f'{elapsed:.2f} s client work' if elapsed is not None else 'Client time unrecorded'
+                receipt_path = project_file(manifest, f"{attempt['job_path']}/job.yaml")
+                if receipt_path.is_file():
+                    receipt = yaml.safe_load(receipt_path.read_text())
+                    backend = receipt.get('backend_execution_seconds')
+                    if backend is None:
+                        times = [seconds for request in receipt.get('requests', [])
+                                 if (seconds := execution_seconds(request.get('history', {}))) is not None]
+                        backend = sum(times) if times else None
+                    if backend is not None:
+                        timing += f' · {backend:.2f} s backend execution'
+                    if receipt.get('recovered_from_backend_history'):
+                        timing += ' · recovered from backend history'
+                settings = json.loads(attempt['settings'])
+                detail = (f'<p>Outside-mask pixels verified · {attempt["requests"]} requests · {timing}</p>'
+                          '<details><summary>Repair settings and job receipt</summary>'
+                          f'<pre>{escape(json.dumps({"job": attempt["job_path"], **settings}, indent=2))}</pre></details>')
+        elif row['repair_status'] == 'skipped':
+            detail = '<p>Original PNG · zero inference requests</p>'
+        if row['repair_error']:
+            detail += f'<p>{escape(row["repair_error"])}</p>'
+    except (OSError, ValueError):
         thumbnails = '<p>Frame or mask artifact is missing or unreadable. Run video-resume to validate.</p>'
-    return f'<article>{header}<div class="pair">{thumbnails}</div></article>'
+    return f'<article>{header}<div class="comparison">{thumbnails}</div>{detail}</article>'
+
+
+def contact_sheet(manifest):
+    boundary = manifest.db.execute("""SELECT before.frame_index FROM frames before
+        JOIN frames after ON after.frame_index=before.frame_index+1
+        WHERE (before.repair_status='completed' AND after.repair_status='skipped')
+        OR (before.repair_status='skipped' AND after.repair_status='completed')
+        ORDER BY before.frame_index LIMIT 1""").fetchone()
+    if boundary is None:
+        boundary = manifest.db.execute("""SELECT frame_index FROM frames
+            WHERE repair_status='completed' ORDER BY frame_index LIMIT 1""").fetchone()
+    start = max(0, boundary[0]-3) if boundary else 0
+    rows = manifest.db.execute('SELECT * FROM frames WHERE frame_index>=? ORDER BY frame_index LIMIT 12', (start,))
+    figures = []
+    for row in rows:
+        label = f'{row["frame_id"]} · {float(row["pts"] * manifest.time_base):.3f} s · {row["repair_status"]}'
+        try:
+            if row['repair_status'] == 'completed':
+                path = project_file(manifest, row['output_path'])
+                if digest(path) != row['output_sha256']:
+                    raise OSError('Repaired output hash changed')
+            elif row['frame_path']:
+                path = manifest.artifact(row['frame_path'])
+            else:
+                raise OSError('Frame has not been extracted')
+            with Image.open(path) as image:
+                figures.append(thumbnail(image.convert('RGB'), label))
+        except (OSError, ValueError, TypeError):
+            figures.append(f'<figure><figcaption>{escape(label)}</figcaption><p>Image unavailable</p></figure>')
+    return f'<div class="contact">{"".join(figures)}</div>'
 
 
 def report(manifest, summary):
@@ -108,11 +194,22 @@ def report(manifest, summary):
                ('Pending analysis', summary['pending_analysis_frames']), ('Review', summary['requires_review']),
                ('Failed', summary['failed_frames'])]
     counters = ''.join(f'<div class="metric"><strong>{value:,}</strong>{label}</div>' for label, value in metrics)
+    repairs = dict(manifest.db.execute('SELECT repair_status, count(*) FROM frames GROUP BY repair_status'))
+    repair_counts = ' · '.join(f'{value:,} {key}' for key, value in sorted(repairs.items()))
+    attempts, actual = manifest.db.execute('SELECT count(*), coalesce(sum(requests),0) FROM repair_attempts').fetchone()
+    repair_progress = (f'<p>Recorded repair attempts {attempts:,} · acknowledged inference requests {actual:,} · '
+                       f'ready frames remaining {repairs.get("ready", 0):,}</p>') if attempts else ''
+    errors_repair = manifest.db.execute("""SELECT f.frame_id, f.pts, a.state, a.error, a.job_path
+        FROM repair_attempts a JOIN frames f ON f.frame_index=a.frame_index
+        WHERE a.state IN ('failed','corrupt','uncertain') ORDER BY a.id DESC LIMIT 100""")
+    failed_rows = ''.join(f'<tr><td>{escape(row[0])}</td><td>{row[1]}</td>'
+                          f'<td>{escape(" · ".join(value for value in row[2:] if value))}</td></tr>'
+                          for row in errors_repair)
     time = summary['estimated_execution_seconds']
     stored = summary['storage']
     workload = [
-        ('Estimated inference requests', f'{summary["estimated_inference_requests"]:,}'),
-        ('Estimated inference pixels', f'{summary["estimated_inference_pixels"]:,}'),
+        ('Estimated requests for all approved masks', f'{summary["estimated_inference_requests"]:,}'),
+        ('Estimated pixels for all approved masks', f'{summary["estimated_inference_pixels"]:,}'),
         ('Estimated backend wall time', f'{time:.1f} s' if time is not None else 'No benchmark supplied'),
         ('Recorded PNG storage', f'{stored["recorded_png_bytes"]:,} bytes'),
         ('Observed active mask storage', f'{stored["observed_active_mask_bytes"]:,} bytes'),
@@ -129,6 +226,9 @@ def report(manifest, summary):
 presentation time base {manifest.time_base}</p>
 <div class="metrics">{counters}</div>
 <h2>Timeline and frame status</h2>{timeline(manifest)}
+<p>Repair states · {escape(repair_counts)}</p>
+{repair_progress}
+<h2>Consecutive frames</h2>{contact_sheet(manifest)}
 <h2>Workload and storage</h2>
 <table><tbody>{estimates}</tbody></table>
 <details><summary>Full counts, planning settings and estimate basis</summary>
@@ -136,7 +236,7 @@ presentation time base {manifest.time_base}</p>
 <h2>Sampled frames and masks</h2><div class="gallery">{cards}</div>
 <h2>Errors and unresolved frames</h2>
 <p>Showing up to 100 recorded diagnostics. The manifest retains all frame records.</p>
-<table><thead><tr><th>Frame</th><th>PTS</th><th>Diagnostic</th></tr></thead><tbody>{rows}</tbody></table>
+<table><thead><tr><th>Frame</th><th>PTS</th><th>Diagnostic</th></tr></thead><tbody>{rows}{failed_rows}</tbody></table>
 <details><summary>Source metadata including audio, subtitles, rotation and color</summary>
 <pre>{escape(json.dumps(metadata, indent=2))}</pre></details></body></html>"""
     destination = manifest.artifact('report.html')

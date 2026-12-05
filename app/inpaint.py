@@ -1,24 +1,48 @@
 """Plan, execute, and record single-image repair jobs."""
 import hashlib
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path
 from struct import iter_unpack
 from time import monotonic
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from PIL import Image, ImageChops
 
-from .comfy import ComfyClient
+from .comfy import BackendExecutionError, ComfyClient, SubmissionUncertain, execution_seconds
 from .config import render_workflow
 from .jobs import generation_parameters, now, resolve_project, write_yaml
 from .mask_cache import MaskCache
-from .masks import MaskSource, acquire_mask, mask_preview, read_source
+from .masks import MaskResult, MaskSource, acquire_mask, mask_preview, read_source, validate_mask
 from .regions import (DimensionLimits, RepairOptions, blending_mask, describe_plan,
                       draw_plan, plan_inference, plan_regions, region_mask)
 
+
+@dataclass(frozen=True)
+class ApprovedAnalysis:
+    mask_path: Path
+    mask_sha256: str
+    result: MaskResult
+    cache: dict
+    frame_provenance: dict
+    identity: str
+
+    def read(self, frame):
+        data = frame.read_bytes()
+        source = read_source(data)
+        payload = self.mask_path.read_bytes()
+        if (self.result.status != 'valid' or self.result.source_dimensions != source.size
+                or self.result.source_identifier != hashlib.sha256(data).hexdigest()
+                or self.mask_sha256 != hashlib.sha256(payload).hexdigest()):
+            raise ValueError('Approved mask or source identity changed')
+        mask = validate_mask(BytesIO(payload), source.size)
+        coverage = 100 * mask.histogram()[255] / (mask.width * mask.height)
+        if not coverage or coverage != self.result.coverage_percentage:
+            raise ValueError('Approved mask coverage does not match the analysis')
+        return data, source, self.result, mask
 
 def prepare_inputs(plan, source, mask, job):
     left, top, right, bottom = plan.content_box
@@ -82,11 +106,24 @@ def model_components(model):
             'vae': checkpoint}
 
 
-def infer_image(settings, parameters, input_paths, job, metadata, request, timeout):
+def local_client(settings):
     url = urlsplit(settings.comfy_url)
     if url.scheme not in ('http', 'https') or url.hostname not in ('localhost', '127.0.0.1', '::1'):
         raise ValueError('Inpainting requires a local loopback ComfyUI endpoint')
-    with ComfyClient(settings.comfy_url) as client:
+    return ComfyClient(settings.comfy_url)
+
+
+def download_result(client, settings, history):
+    images = [image for node in settings.model['output_nodes']
+              for image in history.get('outputs', {}).get(str(node), {}).get('images', [])
+              if image.get('type') == 'output']
+    if len(images) != 1:
+        raise RuntimeError(f'Inpainting requires one saved output image; got {len(images)}')
+    return client.download(images[0])
+
+
+def infer_image(settings, parameters, input_paths, job, metadata, request, timeout):
+    with local_client(settings) as client:
         dedicated = settings.model.get('diffusion_model')
         if dedicated and not metadata.get('backend_schema_verified'):
             client.validate_inpaint_schema(settings.model['checkpoint'], dedicated['filename'])
@@ -103,12 +140,8 @@ def infer_image(settings, parameters, input_paths, job, metadata, request, timeo
         track_job(job, metadata, 'processing')
         history = client.wait(prompt_id, timeout=timeout)
         metadata['history'] = request['history'] = history
-        images = [image for node in settings.model['output_nodes']
-                  for image in history.get('outputs', {}).get(str(node), {}).get('images', [])
-                  if image.get('type') == 'output']
-        if len(images) != 1:
-            raise RuntimeError(f'Inpainting requires one saved output image; got {len(images)}')
-        return client.download(images[0])
+        request['status'] = 'downloading'
+        return download_result(client, settings, history)
 
 
 def configured_cache(projects, options, mode):
@@ -181,13 +214,13 @@ def execute_regions(runtime, job, metadata, project_name, source, approved, comp
             if options.strategy == 'full-frame':
                 metadata['parameters'] = region_parameters
             response = infer_image(runtime, region_parameters, inputs, job, metadata, request, timeout)
-            generated = validate_backend_output(response, canvas.size)
-            opacity = Image.composite(blend.crop(region.crop), Image.new('L', binary.size), binary)
-            result = composite_repair(crop, opacity, generated, canvas)
-            repaired.paste(result, region.crop, binary)
+            composite_region(repaired, crop, blend, binary, region, response)
             request['status'] = 'completed'
         except (Exception, KeyboardInterrupt) as error:
-            uncertain = isinstance(error, (TimeoutError, KeyboardInterrupt)) and request.get('prompt_id')
+            uncertain = request['status'] in ('submitting', 'queued', 'processing', 'downloading') and isinstance(
+                error, (TimeoutError, KeyboardInterrupt, httpx.TransportError, SubmissionUncertain))
+            uncertain |= ('approval_identity' in metadata and request['status'] == 'downloading'
+                          and isinstance(error, httpx.HTTPStatusError))
             request.update(status='unknown' if uncertain else 'failed', error=str(error))
             raise
         finally:
@@ -196,10 +229,69 @@ def execute_regions(runtime, job, metadata, project_name, source, approved, comp
     return repaired
 
 
+def composite_region(repaired, crop, blend, binary, region, response):
+    generated = validate_backend_output(response, region.canvas.size)
+    opacity = Image.composite(blend.crop(region.crop), Image.new('L', binary.size), binary)
+    result = composite_repair(crop, opacity, generated, region.canvas)
+    repaired.paste(result, region.crop, binary)
+
+
+def publish_repair(job, metadata, source, approved, repaired, elapsed):
+    output = job / 'image-000.png'
+    temporary = job / 'image-000.tmp.png'
+    repaired.save(temporary, icc_profile=source.info.get('icc_profile'))
+    validate_output(source, approved, read_source(temporary.read_bytes()))
+    temporary.replace(output)
+    backend_times = [seconds for request in metadata.get('requests', [])
+                     if (seconds := execution_seconds(request.get('history', {}))) is not None]
+    track_job(job, metadata, 'completed', completed_at=now(), outputs=[output.name],
+              backend_execution_seconds=sum(backend_times) if backend_times else None,
+              outside_mask_verified=True, elapsed_seconds=elapsed)
+    return output
+
+
+def recover_submitted_job(runtime, job, frame, approved_analysis, options, parameters):
+    """Recover a fully submitted job from ComfyUI history without issuing a new prompt."""
+    metadata = yaml.safe_load((job / 'job.yaml').read_text())
+    requests = metadata.get('requests', [])
+    if (metadata.get('input_sha256') != approved_analysis.result.source_identifier
+            or metadata.get('approved_snapshot_sha256') != approved_analysis.mask_sha256
+            or metadata.get('approval_identity') != approved_analysis.identity
+            or len(requests) != metadata.get('region_plan', {}).get('inference_requests')
+            or not requests or any(not request.get('prompt_id') for request in requests)):
+        return
+    _, source, _, approved = approved_analysis.read(frame)
+    dimensions, limits = plan_settings(runtime, parameters)
+    components, regions = plan_regions(approved, *dimensions, options, limits)
+    if len(regions) != len(requests):
+        raise ValueError('Recovered region plan differs from the original')
+    started = monotonic()
+    repaired = source.copy()
+    blend = blending_mask(approved, options.feather_radius)
+    with local_client(runtime) as client:
+        for request, region in zip(requests, regions):
+            try:
+                history = request.get('history') or client.completed(request['prompt_id'])
+            except BackendExecutionError as error:
+                request.update(status='failed', error=str(error))
+                track_job(job, metadata, 'failed', error=str(error))
+                return
+            if history is None:
+                return
+            binary = region_mask(region, components)
+            response = download_result(client, runtime, history)
+            composite_region(repaired, source.crop(region.crop), blend, binary, region, response)
+            request.update(status='completed', history=history)
+    elapsed = metadata.get('elapsed_seconds', 0) + (monotonic() - started)
+    metadata['recovered_from_backend_history'] = True
+    output = publish_repair(job, metadata, source, approved, repaired, elapsed)
+    write_yaml(output.with_suffix('.yaml'), metadata)
+
+
 def repair_job(projects, project_name, frame, provider, mask_path=None, *,
                load_inference=None, options=RepairOptions(), cache_mode='use', show_plan=False,
                analysis_only=False, preview=False, prompt=None, seed=None, timeout=1800,
-               on_job_created=None, **overrides):
+               on_job_created=None, approved_analysis=None, **overrides):
     project = resolve_project(projects, project_name)
     if not (project / 'project.yaml').is_file():
         raise ValueError(f'Project does not exist: {project_name}')
@@ -218,14 +310,21 @@ def repair_job(projects, project_name, frame, provider, mask_path=None, *,
     try:
         if on_job_created:
             on_job_created(job)
-        cache = configured_cache(projects, options, cache_mode)
-        cache_details = {}
-        provenance = read_frame_provenance(frame)
+        if approved_analysis is None:
+            cache = configured_cache(projects, options, cache_mode)
+            cache_details = {}
+            provenance = read_frame_provenance(frame)
+            data, source, result, mask = analyze_source(
+                frame, provider, mask_path, cache=cache, cache_mode=cache_mode, cache_details=cache_details,
+                frame_provenance=provenance)
+        else:
+            data, source, result, mask = approved_analysis.read(frame)
+            provenance = approved_analysis.frame_provenance
+            cache_details = approved_analysis.cache
+            metadata['approval_identity'] = approved_analysis.identity
+            metadata['approved_snapshot_sha256'] = approved_analysis.mask_sha256
         if provenance is not None:
             metadata['frame_provenance'] = provenance
-        data, source, result, mask = analyze_source(
-            frame, provider, mask_path, cache=cache, cache_mode=cache_mode, cache_details=cache_details,
-            frame_provenance=provenance)
         metadata['mask_cache'] = cache_details
         metadata['output_dimensions'] = source.size
         metadata['repair_options'] = asdict(options)
@@ -287,12 +386,7 @@ def repair_job(projects, project_name, frame, provider, mask_path=None, *,
                       'method': 'clipped_gaussian' if options.feather_radius else 'disabled'})
             repaired = execute_regions(runtime, job, metadata, project_name, source, mask,
                                        components, regions, options, parameters, timeout)
-            temporary = job / 'image-000.tmp.png'
-            repaired.save(temporary, icc_profile=source.info.get('icc_profile'))
-            validate_output(source, mask, read_source(temporary.read_bytes()))
-            temporary.replace(output)
-            track_job(job, metadata, 'completed', completed_at=now(), outputs=[output.name],
-                      outside_mask_verified=True, elapsed_seconds=monotonic() - started)
+            publish_repair(job, metadata, source, mask, repaired, monotonic() - started)
         write_yaml(output.with_suffix('.yaml'), metadata)
     except (Exception, KeyboardInterrupt) as error:
         uncertain = any(request['status'] == 'unknown' for request in metadata.get('requests', ()))

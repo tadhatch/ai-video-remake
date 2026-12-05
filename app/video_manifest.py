@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from .jobs import resolve_project
 from .video_media import check_stamp, frame_inventory, probe_video, source_identity
 
-SCHEMA = 1
+SCHEMA = 2
 DDL = """
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE frames (
@@ -28,6 +28,28 @@ CREATE TABLE frames (
 CREATE INDEX frames_pts ON frames (pts);
 """
 
+
+def migrate(db, name):
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version == SCHEMA:
+            return
+        if version != 1:
+            raise ValueError('Unsupported video manifest schema')
+        for column in ('output_sha256', 'repair_key', 'repair_error'):
+            db.execute(f'ALTER TABLE frames ADD COLUMN {column} TEXT')
+        db.execute('ALTER TABLE frames ADD COLUMN repair_attempt_id INTEGER')
+        db.execute("""CREATE TABLE repair_attempts (
+            id INTEGER PRIMARY KEY, frame_index INTEGER NOT NULL REFERENCES frames(frame_index),
+            state TEXT NOT NULL, repair_key TEXT NOT NULL, settings TEXT NOT NULL,
+            frame_sha256 TEXT NOT NULL, mask_sha256 TEXT NOT NULL, analysis_identity TEXT NOT NULL,
+            job_path TEXT, output_path TEXT, output_sha256 TEXT, requests INTEGER NOT NULL DEFAULT 0,
+            elapsed_seconds REAL, error TEXT)""")
+        db.execute('CREATE INDEX repair_attempts_frame ON repair_attempts (frame_index, id)')
+        db.execute("""UPDATE frames SET output_path = ? || frame_path, output_sha256 = frame_sha256
+                      WHERE repair_status='skipped' AND frame_path IS NOT NULL""", (f'videos/{name}/',))
+        db.execute(f'PRAGMA user_version={SCHEMA}')
 
 def video_directory(projects, project_name, name):
     project = resolve_project(projects, project_name)
@@ -68,7 +90,7 @@ class Manifest:
             raise ValueError(f'Video manifest does not exist: {path}')
         with closing(sqlite3.connect(path)) as db:
             if db.execute('PRAGMA user_version').fetchone()[0] != SCHEMA:
-                raise ValueError('Unsupported video manifest schema')
+                migrate(db, directory.name)
             yield cls(directory, db)
 
     @contextmanager
@@ -157,7 +179,7 @@ def create_manifest(directory, path):
         with closing(sqlite3.connect(temporary)) as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript(DDL)
-            db.execute(f'PRAGMA user_version = {SCHEMA}')
+            db.execute('PRAGMA user_version = 1')
             db.execute('INSERT INTO settings VALUES (?, ?)', ('video', json.dumps(metadata)))
             with db:
                 db.executemany(
@@ -166,6 +188,7 @@ def create_manifest(directory, path):
                     ((index, f'frame-{index:09d}', pts, origin, duration, *size)
                      for index, pts, origin, duration, size in frame_inventory(path, metadata['video'])))
             check_stamp(path, stamp)
+            migrate(db, directory.name)
         try:
             # Publish a complete inventory without replacing a concurrently created manifest.
             os.link(temporary, final)

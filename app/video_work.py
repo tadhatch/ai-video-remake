@@ -102,7 +102,8 @@ def save_frame(manifest, row, data, base, layout):
     reset = {'analysis_status': 'pending', 'analysis_error': None, 'analysis_identity': None, 'analysis_run': None,
              'mask_result': None, 'mask_cache': None, 'mask_coverage': None, 'mask_path': None,
              'mask_sha256': None, 'repair_status': 'pending', 'skip_reason': None,
-             'inference_jobs': '[]', 'output_path': None} if changed else {}
+             'output_path': None, 'output_sha256': None, 'repair_key': None,
+             'repair_error': None, 'repair_attempt_id': None} if changed else {}
     manifest.update(row['frame_index'], extraction_status='extracted', extraction_error=None,
                     frame_path=relative, frame_sha256=sha, frame_bytes=len(data), **reset)
 
@@ -201,11 +202,18 @@ def analyze(manifest, selection, provider, masks, cache_root, cache_mode, enable
                 atomic_bytes(location, data)
         repair = {'valid': 'ready', 'empty': 'skipped', 'review_required': 'blocked',
                   'invalid': 'blocked', 'provider_failed': 'blocked'}[result.status]
+        same_approval = (result.status == 'valid' and row['analysis_status'] == 'valid'
+                         and row['mask_sha256'] == sha and row['analysis_identity'] == signature)
+        output = row['frame_path'] if result.status == 'empty' else None
+        repair_updates = {} if same_approval else {
+            'repair_status': repair, 'skip_reason': 'empty_mask' if result.status == 'empty' else None,
+            'output_path': str(manifest.artifact(output).relative_to(manifest.directory.parent.parent))
+            if output else None, 'output_sha256': row['frame_sha256'] if output else None,
+            'repair_key': None, 'repair_attempt_id': None, 'repair_error': None}
         manifest.update(row['frame_index'], analysis_status=result.status, analysis_error=result.diagnostic,
                         analysis_identity=signature, analysis_run=operation_id, mask_result=json.dumps(asdict(result)),
                         mask_cache=json.dumps(cache_info), mask_coverage=result.coverage_percentage,
-                        mask_path=relative, mask_sha256=sha, repair_status=repair,
-                        skip_reason='empty_mask' if result.status == 'empty' else None)
+                        mask_path=relative, mask_sha256=sha, **repair_updates)
         measured['written'] += 1
     return measured
 

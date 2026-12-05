@@ -79,9 +79,10 @@ def main(argv=None):
     try:
         command = args.pop('command')
         directory = configuration_directory(args.pop('config_dir'))
-        settings_loader = partial(load_settings, args.pop('profile'), args.pop('model'), directory)
+        profile, model = args.pop('profile'), args.pop('model')
+        settings_loader = partial(load_settings, profile, model, directory)
         if command in video_cli.COMMANDS:
-            result = video_cli.execute(command, args, directory)
+            result = video_cli.execute(command, args, directory, profile=profile, model=model)
         elif command in ('validate-mask', 'analyze-mask', 'preview-mask', 'inpaint'):
             provider = load_provider(args.pop('provider'), directory)
             mask_path = args.pop('mask')
@@ -129,6 +130,11 @@ def main(argv=None):
             result = generate(settings_loader(), args.pop('project'), **args)
         print(result)
         return 0
+    except KeyboardInterrupt:
+        if command not in video_cli.REPAIR_COMMANDS:
+            raise
+        print('Interrupted. Saved work is available for resumption.', file=sys.stderr)
+        return 130
     except Exception as error:
         print(f'Error: {error}', file=sys.stderr)
         return 1

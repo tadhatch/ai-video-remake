@@ -520,3 +520,77 @@ Sparse selections decode from the start of the stream to preserve index
 mapping. PNG compression and source decode speed depend on the clip. Preview
 sampling does not limit inventory size. Frame extraction, mask analysis and
 planning in this phase do not perform video reassembly.
+
+## Resumable video frame repair
+
+Phase 3B connects approved video frames to the existing still-image engine.
+Video repair selects Juggernaut XL (`sdxl-photo-inpaint`) by default. Existing
+still-image defaults and runtime profiles are unchanged. Use global
+`--model` or `--profile` before the video subcommand to override them.
+
+Prepare the approval records with `video-analyze` first. The repair runner
+uses the exact mask snapshot and cache receipt saved by analysis. To approve a
+changed manual mask, rerun analysis for that frame. A changed approval
+invalidates the current output reference and retains earlier job records.
+Empty masks keep the original extracted PNG as the output reference and
+submit zero prompts. Pending analysis, provider failures, invalid masks,
+16-bit repair inputs, and unresolved review results stay out of inference.
+
+The settings in this example are experimental settings for the synthetic
+acceptance fixtures. The first repair command limits its work to one frame,
+and resume continues the saved selection at the same settings.
+
+```sh
+python scripts/video-repair-acceptance.py --project pvrs prepare
+
+ai-video-remake --profile mac-dev video-repair pvrs phase3b-vfr --limit 1 \
+  --strategy regional --regional-min-edge 384 --context-padding 64 \
+  --feather-radius 0 --width 512 --height 512 --strength 0.85 --steps 12 \
+  --cfg 5.5 --seed 42 \
+  --prompt 'Restore the small damaged textured area, following the surrounding color and grain.'
+
+ai-video-remake video-repair-resume pvrs phase3b-vfr
+ai-video-remake video-repair-status pvrs phase3b-vfr --frames 0 6
+ai-video-remake video-validate-outputs pvrs phase3b-vfr
+
+# Optional live test. Wait for a submitted prompt, interrupt its client, then resume.
+python scripts/video-repair-acceptance.py --project pvrs interrupt-motion
+python scripts/video-repair-acceptance.py --project pvrs verify
+```
+
+Use `video-repair-plan` or `video-repair --dry-run` with the settings you intend
+to run. Both calculate eligible frames and request estimates without contacting
+ComfyUI. Selections can use `--frame`, `--frames START END`, `--times START END`,
+or `--all`. Ranges are half-open. Without a selection, repair considers all
+eligible frames. `--limit` caps the number of frames newly attempted per
+invocation. A video seed defaults to 0 so repeated calls with the same
+settings can reuse completed work. Progress counts prompts acknowledged by
+ComfyUI. Timing estimates use observed job time from previous attempts with
+matching effective settings when available.
+
+The manifest upgrades to schema 2 on open. Its attempt table keeps each
+job reference, the approved input identities, effective settings and workflow
+fingerprint, elapsed time, request count, and output hash. A frame moves from
+`ready` to `running`, then to `completed`, `failed`, `corrupt`, or `uncertain`.
+A pre-submission interruption returns the frame to `ready`. A completed
+output is published by the still-image pipeline and independently verified
+before the manifest records its path. Validation rechecks source and mask
+identity, dimensions, output hash, and outside-mask pixels.
+
+`video-repair-resume` can adopt an already published output or recover a
+fully submitted job from available ComfyUI history and retained backend
+output images. This recovery issues no replacement prompts. If identifiers
+or artifacts are missing, or the interruption happened before all regions
+were submitted, the frame can remain uncertain. Confirm backend work has
+finished before explicitly using `video-repair-retry --retry-uncertain`.
+`video-repair-retry` retries only confirmed failed or corrupt rows by default.
+Pass `--replace-stale` with the intended settings to rerun a completed frame
+whose inference settings changed. Use `--frame` to restrict either retry.
+Old attempt records remain available for inspection.
+
+The persistent local report is `projects/pvrs/videos/<name>/report.html`.
+It shows consecutive output frames, including repaired-to-skipped transitions,
+with source, mask and repaired crops, original timestamps, timing, and
+verification. Skipped and repaired outputs retain the original frame indices.
+This phase runs independent still-image repairs and does not encode an
+output video.

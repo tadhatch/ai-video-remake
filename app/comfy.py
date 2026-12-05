@@ -1,9 +1,25 @@
 """ComfyUI HTTP transport with bounded polling and explicit failures."""
 import time
 import uuid
+from json import JSONDecodeError
 from pathlib import Path
 
 import httpx
+
+
+class BackendExecutionError(RuntimeError):
+    """ComfyUI confirmed a submitted prompt failed or was interrupted."""
+
+
+class SubmissionUncertain(RuntimeError):
+    """ComfyUI responded to submission without a usable acknowledgement."""
+
+
+def execution_seconds(history):
+    events = dict(history.get('status', {}).get('messages', []))
+    start = events.get('execution_start', {}).get('timestamp')
+    end = events.get('execution_success', {}).get('timestamp')
+    return (end - start) / 1000 if start is not None and end is not None and end >= start else None
 
 
 class ComfyClient:
@@ -31,10 +47,18 @@ class ComfyClient:
         return '/'.join(filter(None, [result.get('subfolder'), result['name']]))
 
     def submit(self, graph):
-        result = self._json('POST', 'prompt', json={'prompt': graph, 'client_id': str(uuid.uuid4())})
+        try:
+            result = self._json('POST', 'prompt', json={'prompt': graph, 'client_id': str(uuid.uuid4())})
+        except JSONDecodeError as error:
+            raise SubmissionUncertain('ComfyUI returned a malformed submission acknowledgement') from error
+        if not isinstance(result, dict):
+            raise SubmissionUncertain('ComfyUI returned an invalid submission acknowledgement')
         if result.get('error') or result.get('node_errors'):
             raise RuntimeError(f'Workflow rejected: {result}')
-        return result['prompt_id']
+        prompt_id = result.get('prompt_id')
+        if not isinstance(prompt_id, str) or not prompt_id:
+            raise SubmissionUncertain('ComfyUI did not return a prompt identifier')
+        return prompt_id
 
     def validate_inpaint_schema(self, checkpoint, unet):
         def schema(node):
@@ -60,19 +84,22 @@ class ComfyClient:
     def wait(self, prompt_id, timeout=1800, interval=1):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            history = self._json('GET', f'history/{prompt_id}')
-            if prompt_id in history:
-                item = history[prompt_id]
-                status = item.get('status', {})
-                if status.get('status_str') == 'error' or any(
-                    message[0] in ('execution_error', 'execution_interrupted')
-                    for message in status.get('messages', [])
-                ):
-                    raise RuntimeError(f'ComfyUI execution failed: {status}')
-                if status.get('completed'):
-                    return item
+            item = self.completed(prompt_id)
+            if item is not None:
+                return item
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise TimeoutError(f'Timed out waiting for {prompt_id}; it may still be queued/running in ComfyUI')
+
+    def completed(self, prompt_id):
+        item = self._json('GET', f'history/{prompt_id}').get(prompt_id)
+        if item is None:
+            return None
+        status = item.get('status', {})
+        if status.get('status_str') == 'error' or any(
+            message[0] in ('execution_error', 'execution_interrupted') for message in status.get('messages', [])
+        ):
+            raise BackendExecutionError(f'ComfyUI execution failed: {status}')
+        return item if status.get('completed') else None
 
     def download(self, descriptor):
         response = self.http.get('view', params={key: descriptor.get(key, '')
