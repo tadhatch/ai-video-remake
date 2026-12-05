@@ -860,3 +860,40 @@ for offline synchronized playback, including the sailboat at 0.160 s
 and 0.520 s, confidence and rejection maps, and spatial and temporal
 measurements. Keep the report and the referenced project artifacts
 together for offline playback.
+
+## Experimental native video smoke test
+
+`video-native` uses the existing macOS MPS ComfyUI runtime and a separate
+Wan VACE profile in `config/native-video.yaml`. It verifies the three pinned
+checkpoint sizes and hashes before submission. The stock graph batches source
+frames in presentation order and sets the text encoder to CPU. The still-image
+model profiles are unaffected.
+
+The first approved workload uses five frames at 256×144, a fixed prompt and
+seed, and 12 fps. The receipt records the source timestamps, model timestamps,
+resize and padding policy, model and workflow identities, prompt ID, and output
+hashes. To reconcile an acknowledged prompt, rerun the same command with the
+same job name and options. An uncertain submission with no prompt ID requires
+manual queue and history review before any new job is authorized.
+
+```bash
+COMFY_URL=http://127.0.0.1:18188 python -m app.cli video-native pvrs phase5b-watercolor \
+  --source projects/pvrs/fixtures/phase4a-controls/truth-preview.mp4 \
+  --models ../ComfyUI/models --backend-pid PID --comfy-revision COMMIT \
+  --start 9 --length 5 --width 256 --height 144 --fps 12 --seed 42 --steps 20 \
+  --prompt 'Watercolor painting of a sailboat on a lake, preserve the boat, horizon and camera movement, soft pigment on paper'
+```
+
+Use an idle loopback ComfyUI instance. The job records macOS process RSS,
+memory pressure, swap and disk space every two seconds. Stop thresholds are
+three consecutive critical samples, 2 GiB of swap growth, or disk space below
+5 GiB. Checkpoint downloads have a separate 25 GiB free-space gate. An optional
+WebSocket observer uses `aiohttp` from the existing backend environment when
+available to record stage boundaries. Published artifacts live under
+`projects/pvrs/native-video/<job>/`.
+
+The Phase 5B MPS run did not complete generation. It loaded the three
+checkpoints, encoded both prompts, and conditioned five 256×144 frames.
+The resource guard interrupted KSampler when swap grew by 2.54 GiB.
+The source clip, interrupted prompt receipt, and resource data are retained
+locally under `projects/pvrs/native-video/phase5b-watercolor/`.

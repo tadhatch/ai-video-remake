@@ -1,0 +1,21 @@
+"""Command-line entry for the experimental native video adapter."""
+from pathlib import Path
+
+
+def register(commands):
+    parser = commands.add_parser('video-native', help='Run an isolated local Wan VACE clip job')
+    parser.add_argument('project')
+    parser.add_argument('name')
+    parser.add_argument('--source', required=True, type=Path)
+    parser.add_argument('--models', required=True, type=Path)
+    parser.add_argument('--backend-pid', required=True, type=int)
+    parser.add_argument('--comfy-revision', required=True)
+    parser.add_argument('--prompt', required=True)
+    parser.add_argument('--start', type=int, default=0)
+    parser.add_argument('--length', type=int, default=5)
+    parser.add_argument('--width', type=int, default=256)
+    parser.add_argument('--height', type=int, default=144)
+    parser.add_argument('--fps', default='12')
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--steps', type=int, default=20)
+    parser.add_argument('--timeout', type=int, default=1200)

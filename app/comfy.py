@@ -46,9 +46,9 @@ class ComfyClient:
                                 data={'type': 'input', 'overwrite': 'false'})
         return '/'.join(filter(None, [result.get('subfolder'), result['name']]))
 
-    def submit(self, graph):
+    def submit(self, graph, *, client_id=None):
         try:
-            result = self._json('POST', 'prompt', json={'prompt': graph, 'client_id': str(uuid.uuid4())})
+            result = self._json('POST', 'prompt', json={'prompt': graph, 'client_id': client_id or str(uuid.uuid4())})
         except JSONDecodeError as error:
             raise SubmissionUncertain('ComfyUI returned a malformed submission acknowledgement') from error
         if not isinstance(result, dict):

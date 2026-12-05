@@ -1,6 +1,7 @@
 """CLI entry point. Run python -m app.cli --help."""
 import argparse
 import json
+import os
 import sys
 
 from dataclasses import asdict
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from . import postprocess_cli, temporal_repair_cli, video_cli
+from . import native_video_cli, postprocess_cli, temporal_repair_cli, video_cli
 
 from .config import configuration_directory, load_settings, projects_directory
 from .inpaint import analyze_source, completion_statistics, configured_cache, read_frame_provenance, repair_job
@@ -74,6 +75,7 @@ def main(argv=None):
         command.add_argument('--sampler')
         command.add_argument('--scheduler')
         command.add_argument('--timeout', type=float, default=1800)
+    native_video_cli.register(commands)
     postprocess_cli.register(commands)
     temporal_repair_cli.register(commands)
     video_cli.register(commands)
@@ -83,7 +85,18 @@ def main(argv=None):
         directory = configuration_directory(args.pop('config_dir'))
         profile, model = args.pop('profile'), args.pop('model')
         settings_loader = partial(load_settings, profile, model, directory)
-        if command == 'video-temporal-repair':
+        if command == 'video-native':
+            from .native_video import run
+            if model is not None:
+                raise ValueError('Native video uses the pinned Wan VACE profile')
+            profiles = yaml.safe_load((directory/'profiles.yaml').read_text())['profiles']
+            profile_name = profile or os.getenv('AI_PROFILE', 'mac-dev')
+            endpoint = os.getenv('COMFY_URL') or profiles[profile_name]['comfy_url']
+            if profiles[profile_name]['device'] != 'mps':
+                raise ValueError('Phase 5B is scoped to the Mac MPS profile')
+            result = run(argparse.Namespace(**args), directory, resolve_project(projects_directory(), args['project']),
+                         endpoint)
+        elif command == 'video-temporal-repair':
             result = temporal_repair_cli.execute(args, directory, projects_directory())
         elif command in postprocess_cli.COMMANDS:
             result = postprocess_cli.execute(command, args, directory, projects_directory())
