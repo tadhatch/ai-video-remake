@@ -1,9 +1,20 @@
 """CLI entry point. Run python -m app.cli --help."""
 import argparse
+import json
 import sys
 
-from .config import load_settings
-from .jobs import create_project, extract_frame, generate
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path
+
+import yaml
+
+from .config import configuration_directory, load_settings, projects_directory
+from .inpaint import analyze_source, completion_statistics, configured_cache, read_frame_provenance, repair_job
+from .jobs import create_project, extract_frame, generate, resolve_project
+from .mask_cache import MaskCache
+from .masks import load_provider
+from .regions import RepairOptions
 
 
 def main(argv=None):
@@ -14,33 +25,103 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     create = commands.add_parser('create-project')
     create.add_argument('name')
-    create.add_argument('--source', required=True)
+    create.add_argument('--source', required=True, help='Original image or video path')
     extract = commands.add_parser('extract-frame')
     extract.add_argument('project')
     extract.add_argument('--at', type=float, default=0, help='Timestamp in seconds')
     run = commands.add_parser('generate')
-    run.add_argument('project')
-    run.add_argument('--frame', required=True)
-    run.add_argument('--prompt', required=True)
-    run.add_argument('--negative-prompt')
-    run.add_argument('--seed', type=int)
-    for field in ('width', 'height', 'steps'):
-        run.add_argument('--' + field, type=int)
-    for field in ('strength', 'cfg'):
-        run.add_argument('--' + field, type=float)
-    run.add_argument('--sampler')
-    run.add_argument('--scheduler')
-    run.add_argument('--timeout', type=float, default=1800)
+    inpaint = commands.add_parser('inpaint', help='Repair an image inside an approved mask')
+    analyze = commands.add_parser('analyze-mask', help='Record mask acquisition without inference')
+    preview = commands.add_parser('preview-mask', help='Save an overlay without inference')
+    validate = commands.add_parser('validate-mask', help='Report mask validity and coverage as JSON')
+    stats = commands.add_parser('inpaint-stats', help='Report project inpainting completion counts')
+    stats.add_argument('project')
+    cache = commands.add_parser('mask-cache', help='Inspect or clear the local mask cache')
+    cache.add_argument('action', choices=('inspect', 'clear'))
+    for command in (run, inpaint, analyze, preview):
+        command.add_argument('project')
+    for command in (run, inpaint, analyze, preview, validate):
+        command.add_argument('--frame', required=True, help='Source PNG')
+    for command in (inpaint, analyze, preview, validate):
+        command.add_argument('--mask', help='PNG mask path for the manual provider')
+        command.add_argument('--provider', help='Configured mask provider name')
+        cache_flags = command.add_mutually_exclusive_group()
+        cache_flags.add_argument('--no-cache', action='store_const', const='bypass', dest='cache_mode',
+                                 help='Acquire without reading or writing a cache entry')
+        cache_flags.add_argument('--refresh-cache', action='store_const', const='refresh', dest='cache_mode',
+                                 help='Reacquire the mask and replace its cache entry')
+    for command in (inpaint, analyze, preview):
+        command.add_argument('--strategy', choices=('full-frame', 'regional'))
+        command.add_argument('--context-padding', type=int, help='Source pixels around a regional crop')
+        command.add_argument('--group-gap', type=int, help='Maximum nearby bounding-box gap, 0 disables grouping')
+        command.add_argument('--feather-radius', type=int, help='Blend radius in source pixels, 0 disables feathering')
+        command.add_argument('--regional-min-edge', type=int,
+                             help='Minimum regional content longest edge, 0 uses native crop resolution')
+    for command in (analyze, preview):
+        command.add_argument('--width', type=int)
+        command.add_argument('--height', type=int)
+    preview.add_argument('--plan', action='store_true', help='Save an annotated region plan preview')
+    for command in (run, inpaint):
+        command.add_argument('--prompt', required=True)
+        command.add_argument('--negative-prompt')
+        command.add_argument('--seed', type=int)
+        for field in ('width', 'height', 'steps'):
+            command.add_argument('--' + field, type=int)
+        for field in ('strength', 'cfg'):
+            command.add_argument('--' + field, type=float)
+        command.add_argument('--sampler')
+        command.add_argument('--scheduler')
+        command.add_argument('--timeout', type=float, default=1800)
     args = vars(parser.parse_args(argv))
     try:
-        settings = load_settings(args.pop('profile'), args.pop('model'), args.pop('config_dir'))
         command = args.pop('command')
-        if command == 'create-project':
-            result = create_project(settings, **args)
+        directory = configuration_directory(args.pop('config_dir'))
+        settings_loader = partial(load_settings, args.pop('profile'), args.pop('model'), directory)
+        if command in ('validate-mask', 'analyze-mask', 'preview-mask', 'inpaint'):
+            provider = load_provider(args.pop('provider'), directory)
+            mask_path = args.pop('mask')
+            cache_mode = args.pop('cache_mode') or 'use'
+            options_file = directory / 'inpainting.yaml'
+            options_data = yaml.safe_load(options_file.read_text()) if options_file.is_file() else {}
+            if not isinstance(options_data, dict):
+                raise ValueError('inpainting.yaml must contain a settings mapping')
+            for key in ('strategy', 'context_padding', 'group_gap', 'feather_radius', 'regional_min_edge'):
+                value = args.pop(key, None)
+                if value is not None:
+                    options_data[key] = value
+            options = RepairOptions(**options_data)
+            if command == 'validate-mask':
+                cache = configured_cache(projects_directory(), options, cache_mode)
+                details = {}
+                frame = Path(args['frame']).expanduser().resolve()
+                _, _, report, _ = analyze_source(
+                    frame, provider, mask_path, cache=cache, cache_mode=cache_mode,
+                    cache_details=details, frame_provenance=read_frame_provenance(frame))
+                print(json.dumps({**asdict(report), 'cache': details}, indent=2))
+                return int(report.status in ('invalid', 'provider_failed'))
+            show_plan = args.pop('plan', False) or command == 'analyze-mask'
+            inference_loader = partial(settings_loader, inpainting=True)
+            if command != 'inpaint' and not all((directory / f'{name}.yaml').is_file()
+                                                for name in ('models', 'profiles')):
+                inference_loader = None
+            result = repair_job(projects_directory(), args.pop('project'), provider=provider,
+                                mask_path=mask_path, analysis_only=command != 'inpaint',
+                                preview=command == 'preview-mask',
+                                load_inference=inference_loader, options=options,
+                                cache_mode=cache_mode, show_plan=show_plan, **args)
+        elif command == 'mask-cache':
+            result = json.dumps(MaskCache(projects_directory()).manage(clear=args['action'] == 'clear'), indent=2)
+        elif command == 'inpaint-stats':
+            project = resolve_project(projects_directory(), args['project'])
+            if not (project / 'project.yaml').is_file():
+                raise ValueError(f'Project does not exist: {args["project"]}')
+            result = json.dumps(completion_statistics(project), indent=2)
+        elif command == 'create-project':
+            result = create_project(settings_loader(), **args)
         elif command == 'extract-frame':
-            result = extract_frame(settings, args.pop('project'), **args)
+            result = extract_frame(settings_loader(), args.pop('project'), **args)
         else:
-            result = generate(settings, args.pop('project'), **args)
+            result = generate(settings_loader(), args.pop('project'), **args)
         print(result)
         return 0
     except Exception as error:

@@ -1,5 +1,5 @@
 models:
-  sdxl-dev:
+  sdxl-dev: &sdxl
     type: image-to-image
     family: sdxl
     enabled: true
@@ -16,19 +16,44 @@ models:
       scheduler: normal
       negative_prompt: ''
     bindings:
-      checkpoint: [['1', ckpt_name]]
-      image: [['2', image]]
       width: [['3', width]]
       height: [['3', height]]
-      prompt: [['4', text]]
-      negative_prompt: [['5', text]]
-      seed: [['7', seed]]
-      steps: [['7', steps]]
-      cfg: [['7', cfg]]
-      strength: [['7', denoise]]
-      sampler: [['7', sampler_name]]
-      scheduler: [['7', scheduler]]
-      output_prefix: [['9', filename_prefix]]
+      <<: &sdxl_bindings
+        checkpoint: [['1', ckpt_name]]
+        image: [['2', image]]
+        prompt: [['4', text]]
+        negative_prompt: [['5', text]]
+        seed: [['7', seed]]
+        steps: [['7', steps]]
+        cfg: [['7', cfg]]
+        strength: [['7', denoise]]
+        sampler: [['7', sampler_name]]
+        scheduler: [['7', scheduler]]
+        output_prefix: [['9', filename_prefix]]
+  sdxl-photo:
+    <<: *sdxl
+    family: sdxl
+    checkpoint: juggernautXL_ragnarok.safetensors
+  sdxl-inpaint: &sdxl_inpaint
+    <<: *sdxl
+    type: inpainting
+    workflow: workflows/sdxl_inpaint.json
+    inference_dimensions: {multiple: 8, minimum: 8}
+    defaults:
+      width: 512
+      height: 512
+      steps: 20
+      cfg: 6.0
+      strength: 0.75
+      sampler: euler
+      scheduler: normal
+      negative_prompt: ''
+    bindings:
+      <<: *sdxl_bindings
+      mask: [['3', image]]
+  sdxl-photo-inpaint:
+    <<: *sdxl_inpaint
+    checkpoint: juggernautXL_ragnarok.safetensors
   wan-video:
     type: video-to-video
     family: wan

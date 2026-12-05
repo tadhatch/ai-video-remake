@@ -1,0 +1,33 @@
+profile: mac-dev
+model: sdxl-photo-inpaint
+seed: 42
+sampler: euler
+scheduler: normal
+negative_prompt: holes, scratches, solid patches, blur, text, watermarks
+width: 768
+height: 768
+group_gap: 16
+baseline:
+  regional_min_edge: 384
+  context_padding: 64
+  feather_radius: 0
+  strength: 0.85
+  steps: 12
+  cfg: 5.5
+quick:
+  fixtures: [brick, interior, landscape]
+  sweep_fixtures: [brick]
+  sweeps:
+    regional_min_edge: [0, 256, 384, 512, 768]
+    context_padding: [32]
+    feather_radius: [6]
+    strength: [0.65]
+extended:
+  fixtures: [brick, interior, landscape]
+  sweeps:
+    regional_min_edge: [0, 256, 384, 512, 768]
+    context_padding: [32, 64, 128]
+    feather_radius: [0, 3, 6]
+    strength: [0.65, 0.85, 1.0]
+    steps: [12, 20, 30]
+    cfg: [4.0, 5.5, 7.0]

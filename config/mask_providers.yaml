@@ -1,0 +1,4 @@
+default: manual
+providers:
+  manual:
+    type: manual

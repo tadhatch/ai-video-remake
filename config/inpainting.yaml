@@ -1,0 +1,6 @@
+strategy: full-frame
+context_padding: 32
+group_gap: 16
+feather_radius: 0
+cache_enabled: true
+regional_min_edge: 0

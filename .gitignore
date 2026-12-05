@@ -11,6 +11,7 @@ dist/
 .DS_Store
 projects/*
 !projects/.gitkeep
+.mask-cache/
 models/
 checkpoints/
 input/

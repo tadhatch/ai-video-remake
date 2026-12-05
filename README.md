@@ -70,3 +70,307 @@ pytest -q
 ```
 
 Tests cover workflow binding, project isolation, parameter validation, mocked ComfyUI upload/submission/download, errors/timeouts, metadata, and real ffmpeg extraction when available. Real inference requires your separately running backend and checkpoint.
+
+## Repair a still image with a manual mask
+
+Inpainting accepts single-frame 8-bit RGB or RGBA PNG source images and same-size,
+opaque binary PNG masks. Save the mask as 1-bit, grayscale, or RGB. White pixels
+authorize repair and black pixels preserve the original. Use hard edges and include
+as many disconnected white regions as needed. Fully black masks are valid.
+
+The mask registry loads providers from `config/mask_providers.yaml`. The default
+provider, `manual`, takes a PNG path from `--mask`. Select a configured provider
+with `--provider`. Each provider entry specifies a registered `type` and optional
+constructor `options`. Provider code implements the `MaskProvider` protocol and
+registers its factory with `app.masks.registry` at application startup. Acquisition
+takes a source identifier and dimensions, with optional frame index, presentation
+timestamp and rational time base. The resulting report includes provider and version,
+mask location, coverage, duration, status, and optional confidence and diagnostics.
+Future segmentation and damage detectors can implement this same interface and
+return a candidate pending review. The mask commands run with provider configuration alone.
+
+The repair job validates and snapshots the mask, fits the source and mask into
+the requested inference canvas with padding, and uses ComfyUI's built-in
+`ImageToMask` and `SetLatentNoiseMask` nodes to constrain SDXL sampling. Local
+compositing maps the generated image back to source coordinates and replaces only
+approved pixels. The app validates the saved PNG pixel by pixel outside the mask
+before publishing it. RGBA output retains the original alpha channel.
+
+### First acceptance test on a 16 GB M1 Pro
+
+1. In your existing virtual environment, run `python -m pip install -e '.[dev]'`
+   to install Pillow. Start native ComfyUI on `127.0.0.1:8188` using your
+   Apple Silicon PyTorch environment. The existing
+   `juggernautXL_ragnarok.safetensors` checkpoint works with the
+   `sdxl-photo-inpaint` profile. The default `sdxl-inpaint` profile uses
+   `sd_xl_base_1.0.safetensors`. The profiles share the built-in node workflow.
+2. Pick a small RGB or RGBA PNG and create a same-size PNG mask with two small
+   disconnected white areas on black. Set `frame` and `mask` to their paths.
+   Use an unused project name or substitute an existing project for `repair-demo`.
+
+   ```sh
+   frame=/absolute/path/to/source.png
+   mask=/absolute/path/to/mask.png
+   ai-video-remake create-project repair-demo --source "$frame"
+   ai-video-remake validate-mask --frame "$frame" --mask "$mask"
+   ai-video-remake analyze-mask repair-demo --frame "$frame" --mask "$mask"
+   preview_job=$(ai-video-remake preview-mask repair-demo --frame "$frame" --mask "$mask")
+   open "$preview_job/preview.png"
+   ```
+
+3. Inspect the overlay, then pass the saved mask snapshot to inference. Start at
+   512×512 and 12 steps to keep the acceptance run small.
+
+   ```sh
+   repair_job=$(ai-video-remake --profile mac-dev --model sdxl-photo-inpaint \
+     inpaint repair-demo --frame "$frame" --mask "$preview_job/mask.png" \
+     --prompt 'repair the damaged areas, matching the surrounding texture and lighting' \
+     --width 512 --height 512 --steps 12 --seed 42)
+   open "$repair_job/image-000.png"
+   cat "$repair_job/job.yaml"
+   ai-video-remake inpaint-stats repair-demo
+   ```
+
+4. Check the repaired areas and confirm the job reports `completed`. Repeat
+   with a fully black mask and confirm the new job reports `skipped` with
+   `skip_reason: empty_mask`, emits a byte-for-byte copy, and adds one successful
+   job to the project statistics. The black-mask run also works with ComfyUI stopped.
+
+### Configuration, job records, and limits
+
+Set `inpaint_model_profile` on a runtime profile in `config/profiles.yaml` to change
+its default inpainting model, or select one with global `--model`. Model profiles
+in `config/models.yaml` define the checkpoint, workflow, output node, bindings, and
+sampling defaults. Set canvas dimensions, sampler, scheduler, denoise strength,
+CFG, seed, and steps with the same flags as `generate`. Inpainting requires a
+loopback ComfyUI endpoint. Runtime profiles continue to control how you connect to
+native macOS or a local CUDA backend.
+
+Each project stores jobs in `inpainting/<job-id>/` under the configured projects
+directory. The folder contains `job.yaml`, the normalized mask snapshot and hash,
+and, where applicable, preview, inference inputs, and the output PNG and sidecar.
+Inference records include the input hash, runtime and model, canvas mapping, exact
+submitted workflow, prompt ID and history. The flow records pending, analyzed,
+queued and processing states. Processing covers the wait for backend completion.
+A review-required provider result stops before inference. Invalid masks and provider
+failures both fail the job and retain distinct mask statuses. An empty mask skips
+model selection and inference and counts as successful alongside completed repair
+jobs. Analysis and preview jobs are excluded from repair statistics. A timeout
+after submission can leave ComfyUI work active and records an unknown job status.
+Keep the projects directory and ComfyUI's input and output storage private.
+
+The supplied workflow uses general-purpose SDXL checkpoints with a latent noise
+mask. Repair quality depends on the checkpoint, mask, and prompt. Very small
+regions can lose detail on the inference canvas or at latent resolution. Hard mask
+edges can leave seams. Increase canvas dimensions when necessary and within your
+memory budget. PNG output preserves pixel values outside the mask. Ancillary PNG
+metadata may differ.
+
+A future video pipeline should index frames with their original presentation times,
+group frames by scene, track per-frame mask and skip states, and use a dedicated
+temporally conditioned inference strategy per scene or window. A resumable
+manifest should retain the original timing and audio references for reassembly.
+
+## Regional inference, feathering, and mask caching
+
+Phase 2A adds an optional `regional` strategy. The default `full-frame` strategy
+still sends one aspect-fitted source image at the requested canvas dimensions.
+Both use the same ComfyUI workflow, runtime profile, and checkpoint.
+
+### Planning and previews
+
+The planner finds eight-connected white components, including irregular and
+single-pixel-wide shapes. It groups components transitively when their bounding
+boxes are within `group_gap` source pixels on both axes. A gap of zero disables
+grouping. Grouping uses bounding boxes, so a long or concave shape may group
+with another component whose box is close. Separate groups can have overlapping
+context crops. Each inference mask contains only the components assigned to
+that request.
+
+Regional crops extend by `context_padding` source pixels, clipped at image
+boundaries. The planner retains the crop's aspect ratio, scales down only when
+needed to fit the requested width and height, and pads to the model's
+`inference_dimensions.multiple` and `minimum`. The supplied SDXL profiles use
+multiples of 8, with a minimum of 8 pixels per dimension. Regional width and
+height are caps. A small crop can use a much smaller canvas, which can reduce
+detail or context for an SDXL checkpoint. Increase context padding or use
+`full-frame` for comparison.
+
+```sh
+frame=/absolute/path/to/source.png
+mask=/absolute/path/to/mask.png
+
+plan_job=$(ai-video-remake --model sdxl-photo-inpaint preview-mask pvrs \
+  --frame "$frame" --mask "$mask" --strategy regional --plan)
+open "$plan_job/plan-preview.png"
+cat "$plan_job/job.yaml"
+
+ai-video-remake --model sdxl-photo-inpaint analyze-mask pvrs \
+  --frame "$frame" --mask "$mask" --strategy regional
+
+ai-video-remake --profile mac-dev --model sdxl-photo-inpaint inpaint pvrs \
+  --frame "$frame" --mask "$mask" --strategy regional \
+  --context-padding 32 --group-gap 16 --feather-radius 6 \
+  --prompt 'repair damage and match the surrounding texture' \
+  --width 512 --height 512 --steps 12 --seed 42
+```
+
+The annotated preview shows the source, red approved mask overlay, yellow mask
+outlines and component boxes, and cyan crops labeled with their request IDs and
+inference dimensions. Analysis and preview require no backend connection. The
+`region_plan` sidecar section records component count, coverage, planned requests,
+crop dimensions, group membership, canvas padding and scale, and total estimated
+inference pixels. Coordinates are source pixels with exclusive right and bottom
+bounds. Inference jobs record request timings and prompt IDs separately. Several
+small requests can spend more time on sampling, queueing, and transfer overhead
+than one larger request. Estimated pixels and measured elapsed time are separate
+fields.
+
+### Blend and cache settings
+
+The approved binary mask governs which pixels may change. Inference uses a
+separate resampled binary mask for each request. The optional blend mask
+smooths the transition inside the approved region at source resolution.
+`--feather-radius 0` preserves the hard-edge composite. A positive radius applies
+a Gaussian blend clipped to the approved mask, with a quarter-opacity floor to
+keep narrow and small regions visible. A wider radius can retain more damaged
+source pixels near the inner edge. The saved image is checked again for exact
+pixel preservation outside the approved mask. An incomplete regional job
+retains individual request records and publishes no final composite.
+
+Defaults live in `config/inpainting.yaml`: `strategy: full-frame`,
+`context_padding: 32`, `group_gap: 16`, `feather_radius: 0`, and
+`cache_enabled: true`. Older config directories can omit this file and use
+the same defaults. Model-specific dimension limits are optional in the model
+profile. Older job sidecars remain readable without migration.
+
+The cache lives in `.mask-cache/` inside the configured projects root. It is
+shared by jobs under that root and stores one atomic PNG with embedded
+provenance per identity. The key includes the cache schema, source content hash
+and dimensions, provider name, version, normalized configuration, and hashes
+of input dependencies such as the supplied manual mask. Source, mask, and
+provider changes invalidate reuse. Sampling, prompts, resolution, and
+checkpoint changes reuse the same mask entry. Providers can opt into caching
+with a `cache_dependencies(source, mask_path)` method returning JSON-compatible
+dependency fingerprints. Providers with unavailable or untracked dependencies
+are acquired directly.
+
+The cache validates metadata and mask pixels on reads and reacquires missing
+or corrupt entries. It stores validated empty and nonempty masks. Failures
+and candidates awaiting approval are acquired again on subsequent calls.
+Per-job mask snapshots remain linked to their provenance even after clearing
+the cache. Git ignores `.mask-cache/` directories. Keep other private project
+media under an ignored or external projects directory.
+
+```sh
+ai-video-remake mask-cache inspect
+ai-video-remake validate-mask --frame "$frame" --mask "$mask" --no-cache
+ai-video-remake validate-mask --frame "$frame" --mask "$mask" --refresh-cache
+ai-video-remake mask-cache clear
+```
+
+`--no-cache` bypasses reads and writes. `--refresh-cache` reacquires before
+replacing a valid cache result. `clear` removes cache entries under the current
+projects root.
+
+### Reproducible acceptance comparison
+
+Run from the repository root with the virtual environment active and the
+`pvrs` project available. The first command generates deterministic synthetic
+damaged textures and plan previews with no GPU. The second runs the same
+cases against native ComfyUI and your existing Juggernaut XL checkpoint.
+
+```sh
+python scripts/inpaint-acceptance.py --project pvrs
+python scripts/inpaint-acceptance.py --project pvrs --live
+```
+
+The comparison runs both strategies with equivalent generation settings for
+an irregular patch, nearby and distant pairs, an edge repair, and an empty
+mask. It also compares the irregular regional repair at feather radii 0 and
+6. The script independently verifies outside-mask pixels and source
+immutability for generated outputs. The report lists mask coverage, planned
+and submitted requests, dimensions, estimated pixels, measured job and request
+wall times, cache outcome, output dimensions, pixel verification, and final
+status. Request wall time includes local preparation, transfer and queueing
+in addition to backend execution. The live mode also
+reports mean absolute RGB change from the source along the one-pixel inner
+mask boundary for comparing the two feather settings. Check the labeled
+jobs under `pvrs/inpainting/` to inspect the previews and compare seams.
+
+The region planner and compositor operate on a single source and approved
+mask without a backend dependency. When a frame's YAML sidecar supplies
+`frame_index`, `pts` and `time_base` (a numerator and denominator), mask
+providers receive those fields and can include them in cache dependencies.
+A later video planner can
+reuse these pieces across variable-rate frames and skip untouched frames
+while delegating scene-level consistency to a temporal inference strategy.
+
+### Regional resolution and visual quality benchmark
+
+`regional_min_edge` in `config/inpainting.yaml`, or `--regional-min-edge` on
+`inpaint`, `analyze-mask` and `preview-mask`, targets the **longest edge of the
+crop content** in inference pixels. The default `0` keeps native crop resolution
+when it fits. A positive target upscales a smaller crop uniformly. Crops already
+larger than the target keep their native scale when possible. The existing
+`--width` and `--height` settings remain hard canvas caps and take priority if
+the target will not fit. The planner aligns the canvas to the model's dimensions
+using padding around the scaled crop. Final output stays at source resolution.
+The setting applies to regional inference only.
+
+For an experimental regional starting point, try a 384-pixel longest edge,
+64 source pixels of context, no feathering, 0.85 denoise, 12 steps, and CFG
+5.5. Use the contact sheets to judge texture and edge continuity for each
+fixture. Higher resolutions can improve a particular edge and still produce
+worse results on others.
+
+```sh
+ai-video-remake --profile mac-dev --model sdxl-photo-inpaint inpaint pvrs \
+  --frame "$frame" --mask "$mask" --strategy regional \
+  --regional-min-edge 384 --width 512 --height 512 --context-padding 64 \
+  --prompt 'repair the damage and continue the surrounding texture and edges' \
+  --steps 12 --strength 0.85 --cfg 5.5 --seed 42
+```
+
+Run the offline plan first to see the request count and summed inference pixel
+estimate. Start the local ComfyUI runtime before running with `--live`. The
+benchmark uses the configured profile and model, submits jobs sequentially,
+and reuses the local mask cache. A new backend process can amortize checkpoint
+loading across the sequence. Pass `--cold-start` only when starting against a
+fresh backend. The first submitted job is then labeled separately from warm
+sequence jobs. Measured times include local preparation, transfer, queueing,
+and generation.
+
+```sh
+python -m app.benchmark --project pvrs --name regional-quick
+python -m app.benchmark --project pvrs --name regional-quick --live --cold-start
+python -m app.benchmark --project pvrs --name regional-quick --live
+python -m app.benchmark --project pvrs --name regional-quick --report-only
+python -m app.benchmark --project pvrs --mode extended --name regional-extended
+```
+
+Quick mode sweeps five resolutions on brick and adds one comparison each for
+context, feathering and denoise. The interior and landscape fixtures each run
+the baseline. Extended mode runs one-parameter-at-a-time sweeps for resolution,
+context, feathering, denoise, steps and CFG on all three fixtures. The built-in
+fixtures are procedural ground truth with irregular masks, scratches, wood and
+fabric grain, recognizable edges, edge-touching repairs, and disconnected
+damage. Copy `config/regional-benchmark.yaml` and use `--config path/to/file.yaml`
+to tune the matrix. A `references` mapping can point fixture names at local
+photographs, with paths relative to the benchmark configuration. Each photograph
+is center-cropped to the fixture dimensions before the same damage mask is
+applied. Use the optional `prompts` mapping to match the selected photographs.
+For a 1024-pixel experiment, add the target to the sweep and raise the canvas
+caps when the backend's memory budget permits.
+
+Results are stored under `projects/pvrs/benchmarks/<name>/` with fixture PNGs,
+an input fingerprint and attempt history in `benchmark.yaml`, and a
+self-contained `report.html`. Rerun the same command to preserve completed
+jobs and retry unfinished or failed ones. Use a new name when benchmark inputs
+change. The HTML contact sheets include source-pixel repair crops, a 2× toggle,
+a before/after slider and masked differences against ground truth. Masked MAE,
+PSNR, tiled SSIM, and boundary gradient error measure agreement with the
+reference. A plausible replacement texture can score differently from a
+pixel-faithful repair. Compare texture and line continuity in the contact sheets
+when choosing settings. Larger canvases increase work and can change the
+generated geometry.

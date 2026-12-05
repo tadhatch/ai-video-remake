@@ -22,22 +22,31 @@ class Settings:
     comfy_url: str
 
 
-def load_settings(profile=None, model=None, config_dir=None):
+def configuration_directory(config_dir=None):
     load_dotenv(ROOT / '.env', override=False)
-    directory = Path(config_dir or os.getenv('AI_CONFIG_DIR', ROOT / 'config')).expanduser().resolve()
+    return Path(config_dir or os.getenv('AI_CONFIG_DIR', ROOT / 'config')).expanduser().resolve()
+
+
+def projects_directory():
+    return Path(os.getenv('AI_PROJECTS_DIR', ROOT / 'projects')).expanduser().resolve()
+
+
+def load_settings(profile=None, model=None, config_dir=None, *, inpainting=False):
+    directory = configuration_directory(config_dir)
     profiles = yaml.safe_load((directory / 'profiles.yaml').read_text())['profiles']
     models = yaml.safe_load((directory / 'models.yaml').read_text())['models']
     profile_name = profile or os.getenv('AI_PROFILE', 'mac-dev')
     if profile_name not in profiles:
         raise ValueError(f'Unknown profile: {profile_name}')
     selected = profiles[profile_name]
-    model_name = model or selected['model_profile']
+    default_model = selected.get('inpaint_model_profile', 'sdxl-inpaint') if inpainting else selected['model_profile']
+    model_name = model or default_model
     if model_name not in models:
         raise ValueError(f'Unknown model: {model_name}')
     selected_model = models[model_name]
     return Settings(profile_name, selected, model_name, selected_model,
                     (directory.parent / selected_model['workflow']).resolve(),
-                    Path(os.getenv('AI_PROJECTS_DIR', ROOT / 'projects')).expanduser().resolve(),
+                    projects_directory(),
                     os.getenv('COMFY_URL', selected['comfy_url']))
 
 

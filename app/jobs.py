@@ -25,10 +25,14 @@ def write_yaml(path, value):
 
 
 def project_path(settings, name):
+    return resolve_project(settings.projects, name)
+
+
+def resolve_project(projects, name):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}', name):
         raise ValueError('Project name must be 1–80 letters, digits, underscores or hyphens')
-    path = settings.projects / name
-    if path.resolve().parent != settings.projects.resolve():
+    path = projects / name
+    if path.resolve().parent != projects.resolve():
         raise ValueError('Project must remain inside the projects directory')
     return path
 
@@ -36,7 +40,7 @@ def project_path(settings, name):
 def create_project(settings, name, source):
     source = Path(source).expanduser().resolve(strict=True)
     if not source.is_file():
-        raise ValueError('Source must be a video file')
+        raise ValueError('Source must be a file')
     path = project_path(settings, name)
     path.mkdir(parents=True, exist_ok=False)
     (path / 'frames').mkdir()
@@ -63,6 +67,27 @@ def extract_frame(settings, name, at=0):
     return target
 
 
+def generation_parameters(settings, prompt, seed, timeout, overrides, *, dimension_multiple=8):
+    parameters = dict(settings.model['defaults'])
+    parameters.update({key: value for key, value in overrides.items() if value is not None})
+    parameters.update(prompt=prompt, seed=secrets.randbits(63) if seed is None else seed,
+                      checkpoint=settings.model['checkpoint'])
+    if not isinstance(parameters['seed'], int) or not 0 <= parameters['seed'] < 2**64:
+        raise ValueError('Seed must be an integer in [0, 2**64)')
+    for key in ('width', 'height', 'steps'):
+        if not isinstance(parameters[key], int) or parameters[key] <= 0:
+            raise ValueError(f'{key} must be a positive integer')
+    if parameters['width'] % dimension_multiple or parameters['height'] % dimension_multiple:
+        raise ValueError(f'Width and height must be multiples of {dimension_multiple}')
+    if not math.isfinite(parameters['strength']) or not 0 <= parameters['strength'] <= 1:
+        raise ValueError('Strength must be between 0 and 1')
+    if not math.isfinite(parameters['cfg']) or parameters['cfg'] < 0:
+        raise ValueError('CFG must be finite and nonnegative')
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('Timeout must be finite and positive')
+    return parameters
+
+
 def generate(settings, name, frame, prompt, seed=None, timeout=1800, **overrides):
     if not settings.model.get('enabled', True):
         raise ValueError(f'Model {settings.model_name} is not enabled; its workflow is deferred')
@@ -74,23 +99,7 @@ def generate(settings, name, frame, prompt, seed=None, timeout=1800, **overrides
     frame = Path(frame).expanduser().resolve(strict=True)
     if frame.suffix.lower() != '.png':
         raise ValueError('Use a PNG input frame')
-    parameters = dict(settings.model['defaults'])
-    parameters.update({key: value for key, value in overrides.items() if value is not None})
-    parameters.update(prompt=prompt, seed=secrets.randbits(63) if seed is None else seed,
-                      checkpoint=settings.model['checkpoint'])
-    if not isinstance(parameters['seed'], int) or not 0 <= parameters['seed'] < 2**64:
-        raise ValueError('Seed must be an integer in [0, 2**64)')
-    for key in ('width', 'height', 'steps'):
-        if not isinstance(parameters[key], int) or parameters[key] <= 0:
-            raise ValueError(f'{key} must be a positive integer')
-    if parameters['width'] % 8 or parameters['height'] % 8:
-        raise ValueError('Width and height must be multiples of 8')
-    if not math.isfinite(parameters['strength']) or not 0 <= parameters['strength'] <= 1:
-        raise ValueError('Strength must be between 0 and 1')
-    if not math.isfinite(parameters['cfg']) or parameters['cfg'] < 0:
-        raise ValueError('CFG must be finite and nonnegative')
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError('Timeout must be finite and positive')
+    parameters = generation_parameters(settings, prompt, seed, timeout, overrides)
     job_id = uuid.uuid4().hex
     parameters.update(image=frame.name, output_prefix=f'ai-video-remake/{name}/{job_id}')
     graph = render_workflow(settings, parameters)  # validate before contacting the backend
