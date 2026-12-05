@@ -190,6 +190,21 @@ def frame_paths(manifest, row, settings, repair_key):
                             or inputs.hashes['mask_sha256'] != row['mask_sha256']):
                         raise ValueError('Variant source or mask disagrees with the verified frame')
                     result, output, receipt = verify_variant(inputs, settings['variant'])
+                    context = result.get('context')
+                    if context:
+                        target = context['target']
+                        if (context['video_sha256'] != manifest.metadata['sha256']
+                                or target['frame_index'] != row['frame_index']
+                                or target['analysis_identity'] != row['analysis_identity']
+                                or target['pts'] != str(row['pts'] * manifest.time_base)):
+                            raise ValueError('Temporal variant belongs to another frame or approval')
+                        for neighbor in context['neighbors']:
+                            current = next(manifest.rows({'kind': 'frame', 'start': neighbor['frame_index']}), None)
+                            if (current is None or current['frame_sha256'] != neighbor['frame_sha256']
+                                    or current['mask_sha256'] != neighbor['mask_sha256']
+                                    or current['analysis_identity'] != neighbor['analysis_identity']
+                                    or str(current['pts'] * manifest.time_base) != neighbor['pts']):
+                                raise ValueError('Temporal variant neighbor no longer matches the manifest')
                     variant_sha, variant_receipt = digest(receipt), str(receipt)
                     selected, selected_sha = output, result['output_sha256']
                 except (OSError, ValueError, TypeError, KeyError) as error:

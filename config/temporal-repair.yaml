@@ -1,0 +1,12 @@
+max_gap_seconds: 0.20
+min_anchor_fraction: 0.50
+min_region_fraction: 0.35
+min_anchor_pixels: 24
+anchor_radius: 10
+max_flow_spread: 1.0
+max_reference_delta: 18.0
+max_target_anchor_delta: 16.0
+strength: 0.85
+max_color_shift: 30.0
+scene_histogram: 0.48
+scene_rgb: 32.0

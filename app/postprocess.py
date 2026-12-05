@@ -3,7 +3,7 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from errno import EEXIST, ENOTEMPTY
 from io import BytesIO
 from pathlib import Path
@@ -21,6 +21,7 @@ from .masks import read_source, validate_mask
 from .regions import blending_mask
 
 VERSION = '1'
+TEMPORAL_METHODS = ('temporal-blend', 'temporal-color')
 TOKEN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,39}')
 DEFAULTS = {
     'color-luma': dict(strength=.7, boundary_width=4, min_context_pixels=12, max_shift=24),
@@ -201,7 +202,7 @@ def read_job(job, expected_baseline=None):
 
 def variant_parts(selector):
     pieces = selector.split('/')
-    if len(pieces) != 2 or not all(TOKEN.fullmatch(item) for item in pieces) or pieces[1] not in DEFAULTS:
+    if len(pieces) != 2 or not all(TOKEN.fullmatch(item) for item in pieces) or pieces[1] not in (*DEFAULTS, *TEMPORAL_METHODS):
         raise ValueError('Variant must have the form suite/method with a known method')
     return pieces
 
@@ -215,6 +216,8 @@ def verify_variant(inputs, selector):
     directory = variant_directory(inputs.job, selector)
     receipt_path = checked_path(directory/'variant.json')
     result = json.loads(receipt_path.read_text())
+    if not isinstance(result, dict):
+        raise ValueError('Invalid postprocessing variant receipt')
     output = checked_path(directory/'image.png')
     payload = output.read_bytes()
     suite, method = variant_parts(selector)
@@ -222,7 +225,22 @@ def verify_variant(inputs, selector):
             or result.get('method') != method or result.get('suite') != suite
             or result.get('version') != VERSION or not result.get('outside_mask_verified')):
         raise ValueError('Postprocessing variant identity changed')
-    if validate_config(method, result.get('configuration')) != result['configuration']:
+    if method in TEMPORAL_METHODS:
+        from .temporal_repair import options
+
+        context = result.get('context', {})
+        target = context.get('target', {})
+        if (target.get('frame_sha256') != inputs.hashes['source_sha256']
+                or target.get('mask_sha256') != inputs.hashes['mask_sha256']
+                or not isinstance(context.get('neighbors'), list)):
+            raise ValueError('Temporal variant provenance disagrees with its saved repair')
+        configuration = asdict(options(result.get('configuration')))
+        confidence = checked_path(directory/'confidence.png')
+        if sha(confidence.read_bytes()) != result.get('confidence_sha256'):
+            raise ValueError('Temporal confidence artifact identity changed')
+    else:
+        configuration = validate_config(method, result.get('configuration'))
+    if configuration != result['configuration']:
         raise ValueError('Postprocessing variant configuration changed')
     validate_output(inputs.source, inputs.mask, read_source(payload))
     return result, output, receipt_path
@@ -246,6 +264,12 @@ def publish(inputs, suite, method, settings):
     start = monotonic()
     image, evaluation = run_method(method, inputs.source, inputs.baseline, inputs.mask, config)
     duration = monotonic() - start
+    return save_variant(inputs, suite, method, config, image, evaluation, duration)
+
+
+def save_variant(inputs, suite, method, config, image, evaluation, duration, confidence=None):
+    selector = f'{suite}/{method}'
+    directory = variant_directory(inputs.job, selector)
     directory.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=directory.parent, prefix='.postprocess-') as temporary:
         stage = Path(temporary) / 'publish'
@@ -257,13 +281,19 @@ def publish(inputs, suite, method, settings):
         result = {'schema': 1, 'version': VERSION, 'method': method, 'suite': suite,
                   **evaluation, 'inputs': inputs.hashes, 'output_sha256': sha(payload),
                   'outside_mask_verified': True, 'processing_seconds': round(duration, 7)}
+        if confidence is not None:
+            confidence.save(stage/'confidence.png', format='PNG')
+            result['confidence_sha256'] = sha((stage/'confidence.png').read_bytes())
         (stage/'variant.json').write_text(json.dumps(result, indent=2))
         try:
             stage.rename(directory)
         except OSError as error:
             if error.errno not in (EEXIST, ENOTEMPTY):
                 raise
-            return reuse(inputs, selector, config)
+            existing = reuse(inputs, selector, config)
+            if 'context' in evaluation and existing.get('context') != evaluation['context']:
+                raise ValueError('Temporal inputs changed. Choose a new suite name.')
+            return existing
     return {**result, 'path': str(directory/'image.png'), 'receipt': str(directory/'variant.json'), 'reused': False}
 
 

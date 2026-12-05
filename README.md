@@ -812,3 +812,51 @@ Open `projects/pvrs/benchmarks/phase4b-spatial/report.html` for repair
 crops, difference maps, measurements, and synchronized sailboat playback
 at 0.160 s and 0.520 s. The report links to other files within the project
 and works offline when kept with those files.
+
+## Motion-aware variants of saved video repairs
+
+Temporal repair is an opt-in CPU stage using the `.[temporal]` extra.
+It reads saved repairs and uses the immediately preceding and following
+verified source frames. Neighbor masks exclude damaged pixels as
+references. No model is loaded.
+
+```bash
+ai-video-remake video-temporal-repair pvrs phase3b-motion \
+  --suite phase4c --method temporal-blend
+ai-video-remake video-temporal-repair pvrs phase3b-motion \
+  --suite phase4c-combined --spatial-variant phase4b/poisson
+ai-video-remake video-temporal-repair pvrs phase3b-motion --disable
+ai-video-remake video-assemble pvrs phase3b-motion \
+  --variant phase4c-combined/temporal-blend --output-profile master
+ai-video-remake video-assembly-verify pvrs phase3b-motion \
+  --output-name master-phase4c-combined-temporal-blend
+```
+
+Omit `--method` to run both methods independently. `temporal-blend`
+blends toward a verified neighboring observation where the two agree.
+`temporal-color` instead applies a bounded local Lab color shift to the
+saved repair. `--spatial-variant` lets either method use a saved spatial
+variant as its starting point. Use a distinct suite name for every set of
+inputs and settings. See `config/temporal-repair.yaml` for the maximum
+neighbor gap, anchor confidence, region coverage, and agreement thresholds.
+Use `--temporal-config PATH` to supply your own settings.
+
+The stage estimates a local translation from reliable flow around each
+approved repair region. Scene cuts, ambiguous motion, and disagreements
+between neighbors can leave the entire repair unchanged. It cannot
+recover content hidden by persistent damage in both neighbors. Local
+translation is also a limited model for rotation, parallax, and complex
+occlusion. Receipts record the input and output hashes, neighbor hashes
+and timestamps, configuration, confidence, rejection reasons, and CPU
+processing time. FFV1 assembly verifies the selected frame pixels and
+keeps skipped frames on the original timeline.
+
+```bash
+PYTHONPATH=. python scripts/temporal-repair-acceptance.py --project pvrs
+```
+
+Open `projects/pvrs/benchmarks/phase4c-temporal-repair/report.html`
+for offline synchronized playback, including the sailboat at 0.160 s
+and 0.520 s, confidence and rejection maps, and spatial and temporal
+measurements. Keep the report and the referenced project artifacts
+together for offline playback.

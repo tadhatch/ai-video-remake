@@ -284,3 +284,41 @@ def test_postprocessed_variant_requires_explicit_selection_and_separate_identity
     path.write_text(path.read_text() + '\n')
     assert 'variant receipt changed' in cli('video-assembly-verify', 'pvrs', 'test',
                                            '--output-name', candidate['name'], code=1)
+
+
+def test_temporal_variant_provenance_and_lossless_vfr(scene):
+    pytest.importorskip('cv2')
+    cli, prepare, project = scene
+    source, directory = prepare()
+    source_sha = digest(source)
+    baseline = cli('video-assemble', 'pvrs', 'test', '--output-profile', 'master')
+    cli('video-postprocess', 'pvrs', 'test', '--suite', 'spatial', '--method', 'poisson')
+    temporal = cli('video-temporal-repair', 'pvrs', 'test', '--suite', 'sequence',
+                   '--method', 'temporal-blend', '--spatial-variant', 'spatial/poisson')
+    records = temporal['variants']
+    assert [record['context']['target']['frame_index'] for record in records] == [1, 4]
+    assert [[frame['frame_index'] for frame in record['context']['neighbors']] for record in records] == [[0, 2], [3, 5]]
+    for record in records:
+        assert record['version'] and record['context']['video_sha256'] == source_sha
+        assert record['context']['spatial_variant'] == 'spatial/poisson'
+        assert record['output_sha256'] == digest(Path(record['path']))
+        assert record['confidence_sha256'] == digest(Path(record['path']).with_name('confidence.png'))
+        assert record['outside_mask_verified']
+    candidate = cli('video-assemble', 'pvrs', 'test', '--output-profile', 'master',
+                    '--variant', 'sequence/temporal-blend')
+    for key in ('pts_ticks', 'playback_duration_ticks', 'tracks'):
+        assert candidate['verification'][key] == baseline['verification'][key]
+    assert candidate['verification']['lossless_frames_verified'] == 6
+    assembly = json.loads(Path(candidate['receipt']).read_text())
+    for frame in assembly['plan']['frames']:
+        if frame['state'] == 'skipped':
+            assert frame['selected_sha256'] == frame['original_sha256']
+            assert 'variant_receipt' not in frame
+    assert cli('video-assembly-verify', 'pvrs', 'test', '--output-name', candidate['name'])[
+        'output_sha256'] == candidate['output_sha256']
+    assert digest(source) == source_sha
+    assert cli('video-temporal-repair', 'pvrs', 'test', '--disable')['state'] == 'disabled'
+    with Manifest.open(directory) as manifest:
+        manifest.update(0, analysis_identity='changed-approval')
+    assert 'neighbor no longer matches' in cli('video-assembly-plan', 'pvrs', 'test',
+                                               '--variant', 'sequence/temporal-blend', code=1)
