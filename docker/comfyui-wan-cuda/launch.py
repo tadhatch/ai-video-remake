@@ -1,7 +1,9 @@
 """Start stock ComfyUI and serve read-only telemetry on the local workstation."""
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -21,14 +23,35 @@ def integer(path):
     return int(Path(path).read_text().strip())
 
 
+def parse_gpu_sample(output):
+    rows = output.strip().splitlines()
+    fields = [value.strip() for value in rows[0].split(',')] if len(rows) == 1 else []
+    if len(fields) != 4 or any(not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', value) for value in fields):
+        raise ValueError('Expected one NVIDIA telemetry row with four unsigned decimal fields')
+    used, total, utilization, temperature = map(Decimal, fields)
+    if not (0 <= used <= total < 2**43 and total > 0
+            and 0 <= utilization <= 100 and 0 <= temperature <= 150):
+        raise ValueError('NVIDIA telemetry measurement out of range')
+
+    def mib_bytes(value):
+        numerator, denominator = value.as_integer_ratio()
+        return (numerator * 2**20) // denominator
+
+    if mib_bytes(total) == 0:
+        raise ValueError('NVIDIA total memory is below one byte')
+    return {
+        'gpu_used_bytes': mib_bytes(used), 'gpu_total_bytes': mib_bytes(total),
+        'gpu_utilization_percent': float(utilization), 'temperature_c': float(temperature),
+    }
+
+
 def sample():
     gpu = subprocess.check_output(['nvidia-smi', '--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu',
-                                  '--format=csv,noheader,nounits'], text=True, timeout=3).splitlines()[0]
-    used, total, utilization, temperature = (int(value.strip()) for value in gpu.split(','))
+                                  '--format=csv,noheader,nounits'], text=True, timeout=3)
+    measurements = parse_gpu_sample(gpu)
     host = json.loads((STATE/'windows-memory.json').read_text(encoding='utf-8-sig'))
     return {
-        'epoch': time.time(), 'gpu_used_bytes': used*2**20, 'gpu_total_bytes': total*2**20,
-        'gpu_utilization_percent': utilization, 'temperature_c': temperature,
+        'epoch': time.time(), **measurements,
         'allocated_bytes': torch.cuda.memory_allocated(), 'reserved_bytes': torch.cuda.memory_reserved(),
         'peak_allocated_bytes': torch.cuda.max_memory_allocated(),
         'peak_reserved_bytes': torch.cuda.max_memory_reserved(),

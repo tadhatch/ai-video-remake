@@ -1,4 +1,5 @@
 """Validation for private CUDA backend telemetry and stop limits."""
+import math
 import time
 from urllib.parse import urlsplit
 
@@ -31,9 +32,11 @@ def limit_reason(sample, initial, limits, now=None):
                 'wsl_available_bytes', 'wsl_swap_bytes', 'disk_free_bytes')
     host = sample.get('host', {})
     host_keys = ('epoch', 'available_bytes', 'pagefile_used_bytes', 'disk_free_bytes')
-    if any(type(sample.get(key)) not in (int, float) or sample[key] < 0 for key in required) or (
-            not isinstance(host, dict) or any(type(host.get(key)) not in (int, float) or host[key] < 0
-                                              for key in host_keys)):
+    def valid(value):
+        return type(value) is int and value >= 0 or type(value) is float and math.isfinite(value) and value >= 0
+
+    if (any(not valid(sample.get(key)) for key in required)
+            or not isinstance(host, dict) or any(not valid(host.get(key)) for key in host_keys)):
         return 'required CUDA telemetry is missing'
     if abs(now-sample['epoch']) > 15 or abs(now-host['epoch']) > 15:
         return 'CUDA or Windows telemetry is stale'

@@ -130,13 +130,80 @@ and cache usage with `docker system df` after the build.
 
 ## Windows PowerShell — local host telemetry
 
-Run the provided observer in a dedicated PowerShell window on Rasputin. The
-following path assumes the Ubuntu registration is named `Ubuntu`. Replace
-`C:` if the WSL virtual disk resides on another Windows drive.
+Run the observer in a dedicated Windows PowerShell 5.1 session on Rasputin.
+If Windows blocks the unsigned script on the WSL share, the process-scoped
+policy below applies only to that session and expires when it closes. The
+example uses Rasputin's `Ubuntu-24.04` registration and assumes the WSL
+virtual disk is on `C:`. Adjust the UNC paths and drive for other installs.
 
 ```powershell
-& '\\wsl.localhost\Ubuntu\home\tad\ai-video-remake\docker\comfyui-wan-cuda\windows-memory.ps1' -Output '\\wsl.localhost\Ubuntu\home\tad\ai-video-data\comfy-state\windows-memory.json' -WslStorageDrive 'C:'
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$script = '\\wsl.localhost\Ubuntu-24.04\home\tad\ai-video-remake\docker\comfyui-wan-cuda\windows-memory.ps1'
+$state = '\\wsl.localhost\Ubuntu-24.04\home\tad\ai-video-data\comfy-state'
+# Check creation and three consecutive replacements with a separate test file.
+$testFile = Join-Path $state "windows-memory-check-$PID.json"
+& $script -Output $testFile -WslStorageDrive 'C:' -Samples 1
+$first = Get-Content -Raw $testFile | ConvertFrom-Json
+& $script -Output $testFile -WslStorageDrive 'C:' -Samples 3
+$last = Get-Content -Raw $testFile | ConvertFrom-Json
+if (($last.epoch - $first.epoch) -lt 4) { throw 'Telemetry samples did not advance' }
+Remove-Item -LiteralPath $testFile
+
+& $script -Output (Join-Path $state 'windows-memory.json') -WslStorageDrive 'C:'
 ```
+
+The helper writes a complete sample to a uniquely named temporary file on
+the share, then asks the selected WSL distribution to replace the published
+filename atomically using its existing Python 3. The reader continues to use
+`windows-memory.json`. An old `windows-memory.json.tmp` from the previous helper
+can be left in place. The new helper uses a different staging name.
+
+## Telemetry-only update
+
+After the reviewed correction is published, pull it in Ubuntu. Inspect the
+queue before stopping the service. Wait for any active job to finish or
+reconcile its receipt before restarting.
+
+```bash
+cd /home/tad/ai-video-remake
+git pull --ff-only origin main
+cd docker/comfyui-wan-cuda
+curl -fsS http://127.0.0.1:18188/queue | python3 -m json.tool
+# Once queue_running and queue_pending are both empty:
+docker compose --env-file .env -f compose.yaml stop comfyui
+docker compose --env-file .env -f compose.yaml build comfyui
+```
+
+The build uses the existing cache. The changed launcher is copied after
+dependency installation. Leave the model, input, output and state mounts in
+place. Stop the previous Windows observer and start the corrected one using
+the PowerShell commands above. Then start ComfyUI and verify three resource
+responses in Ubuntu.
+
+```bash
+cd /home/tad/ai-video-remake/docker/comfyui-wan-cuda
+docker compose --env-file .env -f compose.yaml up -d --no-build --wait comfyui
+python3 - <<'PYCODE'
+import json
+import time
+from urllib.request import urlopen
+
+last_epoch = None
+for index in range(3):
+    if index:
+        time.sleep(3)
+    with urlopen('http://127.0.0.1:18189/resources', timeout=5) as response:
+        sample = json.load(response)
+    epoch = sample['host']['epoch']
+    if not 0 <= time.time() - epoch <= 15 or (last_epoch is not None and epoch <= last_epoch):
+        raise SystemExit('Windows telemetry is stale or did not advance')
+    last_epoch = epoch
+    print(index + 1, sample['gpu_used_bytes'], sample['gpu_total_bytes'],
+          sample['gpu_utilization_percent'], sample['temperature_c'], epoch)
+PYCODE
+```
+
+Stop after telemetry validation during this update.
 
 ## Ubuntu Bash — reproduce the five-frame workload
 

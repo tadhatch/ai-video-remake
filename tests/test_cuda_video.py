@@ -88,3 +88,11 @@ def test_capability_gate_rejects_unsupported_operations():
     Capabilities(video_to_video=True).require('video_to_video')
     with pytest.raises(ValueError, match='mask_conditioning'):
         Capabilities(video_to_video=True).require('video_to_video', 'mask_conditioning')
+
+
+def test_fractional_gpu_values_preserve_temperature_guard():
+    initial = telemetry()
+    reading = {**initial, 'gpu_utilization_percent': 4.5, 'temperature_c': 82.99}
+    assert limit_reason(reading, initial, LIMITS, now=100) is None
+    assert 'temperature' in limit_reason({**reading, 'temperature_c': 83.01}, initial, LIMITS, now=100)
+    assert limit_reason({**reading, 'temperature_c': float('nan')}, initial, LIMITS, now=100)
