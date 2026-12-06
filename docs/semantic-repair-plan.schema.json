@@ -1,0 +1,277 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Provisional semantic repair plan",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "0.1"
+    },
+    "scene_summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "frames": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pts": {
+            "type": "string",
+            "pattern": "^-?\\d+(/([1-9]\\d*))?$"
+          }
+        },
+        "required": [
+          "index",
+          "pts"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1
+    },
+    "observed_objects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence_frames": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "description",
+          "evidence_frames"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "spatial_relationships": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence_frames": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "description",
+          "evidence_frames"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "motion": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence_frames": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "description",
+          "evidence_frames"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "masked_region": {
+      "type": "object",
+      "properties": {
+        "expected_content": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence_frames": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "description",
+              "evidence_frames"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "geometry_continuation": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence_frames": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "description",
+              "evidence_frames"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "foreground": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence_frames": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "description",
+              "evidence_frames"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "background": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence_frames": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "description",
+              "evidence_frames"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "expected_content",
+        "geometry_continuation",
+        "foreground",
+        "background"
+      ],
+      "additionalProperties": false
+    },
+    "uncertainties": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "confidence": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "model_estimate"
+        },
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "required": [
+        "kind",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "preservation": {
+      "const": "outside-authoritative-mask-and-clean-frames"
+    },
+    "positive_prompt": {
+      "type": "string",
+      "minLength": 1
+    },
+    "negative_prompt": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "schema_version",
+    "scene_summary",
+    "frames",
+    "observed_objects",
+    "spatial_relationships",
+    "motion",
+    "masked_region",
+    "uncertainties",
+    "confidence",
+    "preservation",
+    "positive_prompt",
+    "negative_prompt"
+  ],
+  "additionalProperties": false
+}

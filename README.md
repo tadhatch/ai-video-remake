@@ -1000,3 +1000,12 @@ The next acceptance step is a supervised comparison against the verified
 t33 baseline. An 81-frame confirmation requires a separate approval after
 the 33-frame comparisons. Inference and thermal defaults stay fixed.
 See the [Phase 6F WSL runbook](docker/comfyui-wan-cuda/README.md#phase-6f-reference-image-conditioning).
+
+### Phase 6G local semantic feasibility
+
+Phase 6F GPU quality validation is still outstanding. Phase 6G.1 proposes an
+independent local semantic-analysis worker with a persisted, provisional plan
+and a process exit before any later pixel generation. The offline fixtures
+cover scene understanding, damage, visual references, motion, uncertainty,
+foreground boundaries and scene cuts. Model acquisition and live trials
+require separate approval. See the [model comparison, Mac preflight and benchmark proposal](docs/phase6g1-local-vision.md).
