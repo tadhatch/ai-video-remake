@@ -18,6 +18,7 @@ def register(commands):
     parser.add_argument('--comfy-revision', required=True)
     parser.add_argument('--prompt', required=True)
     parser.add_argument('--mask-manifest', type=Path, help='Opt in to source-resolution masked restoration')
+    parser.add_argument('--reference-image', type=Path, help='Optional local PNG or JPEG for Wan VACE conditioning')
     parser.add_argument('--strategy', choices=('full-frame', 'regional'), default='full-frame')
     parser.add_argument('--context-padding', type=int, default=32, help='Regional context in source pixels')
     parser.add_argument('--conditioning-mask-expansion', type=int, default=0, help='Inference-only source-pixel dilation')

@@ -1,6 +1,7 @@
 """Stock ComfyUI implementation for source-conditioned video clips."""
 import asyncio
 import json
+import re
 import threading
 import time
 
@@ -8,10 +9,13 @@ from .comfy import ComfyClient
 from .inference import Capabilities
 
 
+REFERENCE_REVISION = 'fbed745c8d7d62573b099cd61fe51cb64b9b807e'
+
+
 class ComfyVideo(ComfyClient):
     provider = 'comfyui'
     capabilities = Capabilities(image_generation=True, inpainting=True, video_to_video=True,
-                                mask_conditioning=True, asynchronous=True, cancellation=True, recovery=True)
+                                mask_conditioning=True, reference_conditioning=True, asynchronous=True, cancellation=True, recovery=True)
 
     def idle(self):
         return not any(self._json('GET', 'queue').values())
@@ -63,6 +67,13 @@ class ComfyVideo(ComfyClient):
         schemas = {kind: self._json('GET', f'object_info/{kind}').get(kind)
                    for kind in sorted({node['class_type'] for node in workflow.values()})}
         validate_graph(workflow, schemas)
+        if 'reference' in workflow:
+            condition = workflow['condition']['inputs']
+            limits = schemas['WanVaceToVideo']['input']['required']
+            for key in ('width', 'height', 'length'):
+                bounds = limits[key][1]
+                if not bounds['min'] <= condition[key] <= bounds['max']:
+                    raise ValueError(f'Unsupported Wan reference workflow {key}')
         return schemas
 
     def outputs(self, history, length):
@@ -72,7 +83,7 @@ class ComfyVideo(ComfyClient):
         return images
 
 
-def graph(names, paths, width, height, seed, prompt, steps, masks=None):
+def graph(names, paths, width, height, seed, prompt, steps, masks=None, reference=None):
     if len(paths) < 5 or len(paths) % 4 != 1 or min(width, height) < 16 or width % 16 or height % 16:
         raise ValueError('Wan requires 16-pixel dimension multiples and 4n+1 frames')
     nodes = {}
@@ -99,14 +110,28 @@ def graph(names, paths, width, height, seed, prompt, steps, masks=None):
             frame = add(f'mask-frame-{index}', 'LoadImage', image=path)
             mask_batch = add(f'mask-batch-{index}', 'ImageBatch', image1=mask_batch, image2=frame)
         conditioning['control_masks'] = add('control-masks', 'ImageToMask', image=mask_batch, channel='red')
+    if reference is not None:
+        conditioning['reference_image'] = add('reference', 'LoadImage', image=reference)
     add('condition', 'WanVaceToVideo', width=width, height=height, length=len(paths), batch_size=1,
         strength=1., positive=positive, negative=negative, vae=vae, control_video=batch, **conditioning)
     latents = add('sample', 'KSampler', model=model, positive=['condition', 0], negative=['condition', 1],
                   latent_image=['condition', 2], seed=seed, steps=steps, cfg=5.,
                   sampler_name='euler', scheduler='simple', denoise=1.)
+    if reference is not None:
+        latents = add('trim-reference', 'TrimVideoLatent', samples=latents, trim_amount=['condition', 3])
     decoded = add('decode', 'VAEDecode', samples=latents, vae=vae)
     add('save', 'SaveImage', images=decoded, filename_prefix='phase5b/wan')
     return nodes
+
+
+def verify_reference_outputs(images):
+    """Check SaveImage batch order without sorting or dropping any frame."""
+    names = [re.fullmatch(r'wan_(\d+)_\.png', item.get('filename', '')) for item in images]
+    if not all(names) or len({item.get('subfolder') for item in images}) != 1:
+        raise ValueError('Unexpected reference-conditioned SaveImage sequence')
+    counters = [int(name[1]) for name in names]
+    if counters != list(range(counters[0], counters[0]+len(images))):
+        raise ValueError('Reference-conditioned frames are not in SaveImage batch order')
 
 
 def validate_graph(graph_data, schemas):

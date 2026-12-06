@@ -11,6 +11,7 @@ class Capabilities:
     asynchronous: bool = False
     cancellation: bool = False
     recovery: bool = False
+    reference_conditioning: bool = False
 
     def require(self, *operations):
         missing = [operation for operation in operations if not getattr(self, operation, False)]

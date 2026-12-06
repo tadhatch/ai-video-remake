@@ -73,13 +73,14 @@ def test_resource_summary_distinguishes_peak_types():
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg tools required')
-@pytest.mark.parametrize('case', ('empty', 'intermittent', 'regional', 'stationary'))
+@pytest.mark.parametrize('case', ('empty', 'empty-reference', 'intermittent', 'regional', 'stationary'))
 def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
     from app import native_video
     module = runpy.run_path(str(ROOT/'scripts/native-restoration-acceptance.py'))
     project = tmp_path/'pvrs'
     module['prepare'](project/'fixtures')
-    fixture_case = 'intermittent' if case == 'regional' else case
+    fixture_case = {'regional': 'intermittent', 'empty-reference': 'empty'}.get(case, case)
+    empty = fixture_case == 'empty'
     fixture = project/'fixtures'/'phase6c'/fixture_case
     model_names = {key: {'filename': key} for key in ('diffusion_models', 'text_encoders', 'vae')}
     monkeypatch.setattr(native_video, 'components', lambda *_: ('fake', model_names))
@@ -93,7 +94,7 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
         provider = 'comfyui'
 
         def __init__(self, _):
-            assert case != 'empty'
+            assert not empty
 
         def __enter__(self):
             return self
@@ -127,7 +128,8 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
             return {'outputs': {'save': {'images': [{}] * 5}}}
 
         def outputs(self, _, count):
-            return [{}] * count
+            return [{'filename': f'wan_{index:05}_.png', 'subfolder': 'phase5b', 'type': 'output'}
+                    for index in range(count)]
 
         def download(self, _):
             data = BytesIO()
@@ -136,12 +138,17 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
 
     monkeypatch.setattr(native_video, 'ComfyVideo', Client)
     args = SimpleNamespace(name=f'phase6c-{case}', mask_manifest=fixture/'masks.json',
-                           source=fixture/'source.mp4', models=tmp_path if case != 'empty' else tmp_path/'absent',
+                           source=fixture/'source.mp4', models=tmp_path if not empty else tmp_path/'absent',
                            cuda_telemetry='http://127.0.0.1:1', cuda_min_available_mib=4096,
                            cuda_max_paging_mib=2048, seed=42, steps=20, timeout=5, backend_pid=None,
                            fps='12', width=256, height=144, start=0, length=5, prompt='restore',
                            comfy_revision='test')
     endpoint = 'http://127.0.0.1:1'
+    if case in ('empty-reference', 'regional'):
+        from app.comfy_video import REFERENCE_REVISION
+        args.comfy_revision = REFERENCE_REVISION
+        args.reference_image = fixture/'truth'/'frame-000000000.png'
+        reference_bytes = args.reference_image.read_bytes()
     if case == 'regional':
         import httpx
         args.max_temperature_c = 85
@@ -154,6 +161,10 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
         args.dry_run = False
         with pytest.raises(httpx.ReadTimeout):
             native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
+        args.reference_image.write_bytes((fixture/'truth'/'frame-000000001.png').read_bytes())
+        with pytest.raises(ValueError, match='different inputs'):
+            native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
+        args.reference_image.write_bytes(reference_bytes)
     if case == 'stationary':
         from app import native_scaling as scaling
         args, planned = scaling.plan('r256', None, project, ROOT/'config', endpoint, tmp_path)
@@ -183,14 +194,20 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
     job = native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
     assert json.loads((job/'job.json').read_text())['outside_mask_verified']
     assert native_video.run(args, ROOT/'config', project, endpoint, 'cuda') == job
-    assert len(calls) == (case != 'empty')
+    assert len(calls) == (not empty)
     state = json.loads((job/'job.json').read_text())
     expected_temperature = 85 if case == 'regional' else 83
     assert state['spec']['cuda_telemetry']['limits']['max_temperature_c'] == expected_temperature
-    if case != 'empty':
+    if case in ('empty-reference', 'regional'):
+        assert state['spec']['reference_image']['processed_dimensions'] == [256, 144]
+        assert state['outputs']['reference.png'] == state['spec']['reference_image']['processed_sha256']
+        assert args.reference_image.read_bytes() == reference_bytes
+        if empty:
+            assert 'prompt_id' not in state and not (job/'workflow.json').exists()
+    if not empty:
         summary = json.loads((job/'resource-summary.json').read_text())
         assert summary['thresholds']['max_temperature_c'] == expected_temperature
-    indices = range(5) if case == 'empty' else (1, 3)
+    indices = range(5) if empty else (1, 3)
     assert all((job/'source'/f'{i:03d}.png').read_bytes() == (job/'generated'/f'{i:03d}.png').read_bytes()
                for i in indices)
     if case == 'regional':
@@ -202,7 +219,10 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
                 filename = f'{i:03d}.png'
                 assert (variant/'frames'/filename).read_bytes() == (job/'source'/filename).read_bytes()
             assert derive(job, method) == variant
-        assert compare([job], job/'regional-review', fixture/'truth').is_file()
+        review = compare([job], job/'regional-review', fixture/'truth', evaluation_indices=[1, 2, 3])
+        assert 'Processed conditioning reference' in review.read_text()
+        report = json.loads((review.parent/'results.json').read_text())
+        assert [row['source_frame'] for row in report['methods'][0]['frames']] == [1, 2, 3]
         assert len(calls) == 1
         args.conditioning_mask_expansion = 0
         with pytest.raises(ValueError, match='different inputs'):
@@ -214,6 +234,8 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
             native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
         assert json.loads((job/'job.json').read_text())['status'] == 'corrupt'
         (job/'generated/000.png').write_bytes(removed)
+        return
+    if case == 'empty-reference':
         return
     # Exercise the offline evaluator with a synthetic comparison arm and no real inference.
     baseline = project/'baseline'

@@ -15,9 +15,10 @@ import yaml
 from PIL import Image
 
 from .comfy import BackendExecutionError, execution_seconds
-from .comfy_video import ComfyVideo, graph, node_times, observe, validate_graph
+from .comfy_video import (ComfyVideo, REFERENCE_REVISION, graph, node_times, observe,
+                          validate_graph, verify_reference_outputs)
 from .cuda_video import collect, limit_reason, loopback, thermal_threshold
-from . import native_restore
+from . import native_reference, native_restore
 from .resource_summary import publish_summary
 from .video_manifest import atomic_bytes
 from .assembly_media import rotation
@@ -256,6 +257,15 @@ def run(args, config, project, endpoint, device='mps'):
     source = args.source.resolve(strict=True)
     fps = Fraction(args.fps)
     dimensions = (args.width, args.height)
+    reference_path = getattr(args, 'reference_image', None)
+    reference = None
+    reference_png = None
+    if reference_path is not None:
+        if args.comfy_revision != REFERENCE_REVISION:
+            raise ValueError('Reference conditioning requires the verified pinned ComfyUI revision')
+        if min(dimensions) < 16 or max(dimensions) > 16384 or any(value % 16 for value in dimensions):
+            raise ValueError('Reference conditioning requires 16-pixel canvas multiples')
+        reference_png, reference = native_reference.prepare(reference_path, dimensions)
     missing = [name for name in ('ffmpeg', 'ffprobe') if not shutil.which(name)]
     if missing:
         raise ValueError('Install FFmpeg and FFprobe, then run python scripts/check-local-deps.py')
@@ -290,7 +300,8 @@ def run(args, config, project, endpoint, device='mps'):
         check_stamp(source, stamp)
         return json.dumps({'source_sha256': metadata['sha256'], 'frame_mapping': mapping,
                            'authoritative_masks': [item for _, item in masks],
-                           'inference_skipped': skip, 'geometry': geometry}, indent=2)
+                           'inference_skipped': skip, 'geometry': geometry,
+                           **({'reference_image': reference} if reference else {})}, indent=2)
     volumes = (project, Path(tempfile.gettempdir()))
     if not skip:
         models = args.models.resolve(strict=True)
@@ -300,7 +311,8 @@ def run(args, config, project, endpoint, device='mps'):
     space = storage(volumes, minimum=STOP['minimum_free_bytes'])
     model, names = (None, {}) if skip else components(config/'native-video.yaml', models)
     if not skip:
-        graph(names, ['pending']*args.length, *dimensions, args.seed, args.prompt, args.steps)
+        graph(names, ['pending']*args.length, *dimensions, args.seed, args.prompt, args.steps,
+              reference='pending' if reference else None)
     spec = {'source': str(source), 'source_sha256': metadata['sha256'], 'model': model,
             'components': names, 'dimensions': list(dimensions), 'seed': args.seed, 'prompt': args.prompt,
             'steps': args.steps, 'fps': str(fps), 'frame_mapping': json.loads(json.dumps(mapping)),
@@ -313,6 +325,8 @@ def run(args, config, project, endpoint, device='mps'):
                               'letterbox; source-relative playback PTS with absolute source PTS in frame mapping')
         if regional_options:
             spec['regional_geometry'] = json.loads(json.dumps(geometry))
+    if reference:
+        spec['reference_image'] = reference
     if cuda:
         spec['cuda_telemetry'] = cuda
     if receipt.exists():
@@ -338,6 +352,15 @@ def run(args, config, project, endpoint, device='mps'):
     def persist():
         write(receipt, state)
 
+    reference_stage = job/'reference.png'
+    if reference:
+        if reference_stage.exists():
+            if digest(reference_stage) != reference['processed_sha256']:
+                raise ValueError('Staged reference image changed')
+        elif state.get('prompt_id'):
+            raise ValueError('Staged reference image is missing')
+        else:
+            atomic_bytes(reference_stage, reference_png)
     if skip:
         write(job/'geometry.json', geometry)
         native_restore.prepare(job, source, stream, mapping, masks, dimensions, geometry)
@@ -351,6 +374,8 @@ def run(args, config, project, endpoint, device='mps'):
         state.update(inference_skipped='all authoritative masks empty', execution_seconds=None,
                      node_timing={'status': 'unavailable', 'reason': 'inference skipped'})
         complete_masked(job, state, args.length)
+        if reference:
+            state['outputs']['reference.png'] = reference['processed_sha256']
         persist()
         return job
 
@@ -368,6 +393,8 @@ def run(args, config, project, endpoint, device='mps'):
         if first['pressure_level'] >= 4 or first['disk_free_bytes'] < STOP['minimum_free_bytes']:
             raise ValueError('System is already under resource pressure')
     recovering = bool(state.get('prompt_id'))
+    if recovering and reference and digest(job/'workflow.json') != state.get('workflow_sha256'):
+        raise ValueError('Reference workflow changed since submission')
     with ComfyVideo(endpoint) as client:
         if not recovering:
             if not client.idle():
@@ -377,6 +404,7 @@ def run(args, config, project, endpoint, device='mps'):
                 raise ValueError(f'Native video requires a {device} ComfyUI backend')
             state['runtime'] = stats
             prepared = job/'source'
+            reference_upload = client.upload(reference_stage) if reference else None
             if masks is not None:
                 write(job/'geometry.json', geometry)
                 native_restore.prepare(job, source, stream, mapping, masks, dimensions, geometry)
@@ -387,7 +415,7 @@ def run(args, config, project, endpoint, device='mps'):
                     sorted((job/'conditioning-masks').glob('*.png')), dimensions, args.length)
                 state['source_frame_hashes'] = [digest(job/'source'/f'{i:03d}.png') for i in range(args.length)]
                 workflow = graph(names, [client.upload(path) for path in paths], *dimensions,
-                                 args.seed, args.prompt, args.steps, masks=conditioning)
+                                 args.seed, args.prompt, args.steps, masks=conditioning, reference=reference_upload)
                 state['staged_frame_hashes'] = staged_hashes(job)
                 check_stamp(source, stamp)
             else:
@@ -404,7 +432,7 @@ def run(args, config, project, endpoint, device='mps'):
                 video(prepared, job/'source.mp4', fps)
                 check_stamp(source, stamp)
                 workflow = graph(names, [client.upload(path) for path in paths], *dimensions,
-                                 args.seed, args.prompt, args.steps)
+                                 args.seed, args.prompt, args.steps, reference=reference_upload)
             schemas = client.validate(workflow)
             write(job/'workflow.json', workflow)
             write(job/'schemas.json', schemas)
@@ -447,6 +475,11 @@ def run(args, config, project, endpoint, device='mps'):
             if masks is not None and state['staged_frame_hashes'] != staged_hashes(job):
                 raise ValueError('Staged restoration inputs changed')
             images = client.outputs(history, args.length)
+            if reference:
+                verify_reference_outputs(images)
+                if (digest(reference_path) != reference['original_sha256']
+                        or digest(reference_stage) != reference['processed_sha256']):
+                    raise ValueError('Original or staged reference changed')
             with tempfile.TemporaryDirectory(dir=job) as scratch:
                 staging = Path(scratch)
                 frames = staging/('model-generated' if masks is not None else 'generated')
@@ -480,6 +513,8 @@ def run(args, config, project, endpoint, device='mps'):
                                     [*sorted((job/'generated').glob('*.png')), *sorted((job/'source').glob('*.png')),
                                      job/'source.mp4', job/'generated.mp4', job/'comparison.mp4', job/'report.html']}
                 state['status'] = 'completed'
+            if reference:
+                state['outputs']['reference.png'] = reference['processed_sha256']
         except (httpx.HTTPError, subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
             state.update(status='corrupt', error=str(error))
             raise

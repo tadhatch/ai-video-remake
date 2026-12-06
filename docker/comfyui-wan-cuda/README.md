@@ -664,3 +664,118 @@ explorer.exe "$(wslpath -w "$review")"
 
 The report compares completed quality results and shows each attempt's
 thermal limit, telemetry, timing, and prompt ID separately. Stop at t65 for review.
+
+## Phase 6F reference-image conditioning
+
+Use the existing dedicated Wan backend, models and Windows telemetry helper.
+Each arm stays at 512×288, 12 FPS, seed 42 and 20 steps, using the Phase 6E
+prompt, Euler/simple, CFG 5, denoise 1, full-frame mode and zero expansion.
+The initial A–D comparisons cover a 33-frame clip and score absolute source
+frames 38–42. The synthetic full-scene and cropped sailboat references use
+frame 21. The alternate full scene uses frame 60. These clean inputs come
+from the same synthetic scene but lie outside the 33-frame clip and scoring
+window. The optional 81-frame clip contains both reference source frames.
+
+From Ubuntu WSL2:
+
+```bash
+cd /home/tad/ai-video-remake
+git switch main
+git pull --ff-only origin main
+.venv/bin/python -m pip check
+.venv/bin/python scripts/check-local-deps.py
+export COMFY_URL=http://127.0.0.1:18188
+
+run6f() {
+  .venv/bin/python -m app.native_scaling --reference-benchmark \
+    --models /home/tad/ai-video-data/models "$@"
+}
+
+run6f prepare
+curl -fsS "$COMFY_URL/system_stats" | .venv/bin/python -m json.tool
+curl -fsS "$COMFY_URL/queue" | .venv/bin/python -m json.tool
+curl -fsS http://127.0.0.1:18189/resources | .venv/bin/python -m json.tool
+curl -fsS "$COMFY_URL/object_info/WanVaceToVideo" | .venv/bin/python -m json.tool
+curl -fsS "$COMFY_URL/object_info/TrimVideoLatent" | .venv/bin/python -m json.tool
+
+for stage in a b c d; do run6f plan "$stage" || break; done
+```
+
+Confirm a CUDA device, an empty queue and fresh Windows telemetry. The VACE
+schema must expose `reference_image` as IMAGE and output slot 3 as INT.
+`TrimVideoLatent` must accept LATENT samples and an INT trim amount.
+The client applies EXIF orientation and aspect-fits the reference onto a
+neutral-gray RGB canvas. The pinned implementation receives the target
+dimensions and encodes one still as a leading latent slice. The graph passes
+the emitted trim count to the stock trim node before VAE decoding. Saved frame
+count, dimensions and batch ordering are checked before publication.
+
+Use the saved Phase 6E t33 job path from its successful receipt. This verifies
+saved output and workflow hashes without a backend submission:
+
+```bash
+baseline=$(.venv/bin/python - <<'PY'
+import json
+from app.config import configuration_directory, projects_directory
+
+configuration_directory()
+receipt = json.loads((projects_directory()/'pvrs/benchmarks/phase6e/stage-t33.json').read_text())
+assert receipt['status'] == 'completed', receipt['status']
+print(receipt['job'])
+PY
+) &&
+run6f run a --approve --reuse "$baseline"
+```
+
+Run the first reference-conditioned tier only after A verifies. Stop at B for
+visual and resource review before separately approving C or D.
+
+```bash
+run6f run b --approve
+```
+
+The native CUDA resource guards remain active, including the default 83°C
+thermal guard. Reference conditioning adds a VAE encode and a leading sampler
+latent slice. Its live memory and time overhead remain to be measured.
+
+Generate the report after B. Raw output is used for the primary review.
+The offline Poisson variant is optional.
+
+```bash
+review=$(run6f report) &&
+printf '%s\n' "$(wslpath -w "$review")" &&
+explorer.exe "$(wslpath -w "$review")"
+```
+
+```bash
+# Optional offline processing, followed by an updated snapshot.
+run6f postprocess b &&
+review=$(run6f report) &&
+explorer.exe "$(wslpath -w "$review")"
+```
+
+The default report directory in Windows Explorer is
+`\\wsl.localhost\Ubuntu-24.04\home\tad\ai-video-remake\projects\pvrs\benchmarks\phase6f`.
+Open `matched/report.html` from the snapshot for synchronized playback.
+Reports include source and undamaged ground truth, processed references,
+the central repair regions, timing and sampled resource use. Preserve the
+project tree for relative media links.
+
+If B was interrupted with a known prompt ID, use the first command below to
+reconcile it. Use the second command only after a terminal unsuccessful
+result and an explicit decision to retry. Keep the same ComfyUI process so
+live history can verify terminal failure. An ambiguous or missing prompt ID
+requires manual review.
+
+```bash
+run6f run b --approve --resume
+```
+
+```bash
+run6f run b --approve --retry-failed
+```
+
+C and D have separate approvals, `run6f run c --approve` and
+`run6f run d --approve`. After reviewing all 33-frame arms, the matching
+`confirm-b`, `confirm-c` or `confirm-d` stage can be planned separately.
+Run a confirmation only with explicit approval for that 81-frame workload.

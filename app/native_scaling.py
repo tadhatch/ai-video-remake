@@ -11,11 +11,11 @@ from tempfile import mkdtemp
 import time
 from types import SimpleNamespace
 
-from app import native_video, regional_review, scaling_fixture
+from app import native_video, reference_benchmark, regional_review, scaling_fixture
 import httpx
 
 from app.comfy import execution_seconds
-from app.comfy_video import ComfyVideo, graph
+from app.comfy_video import ComfyVideo, REFERENCE_REVISION, graph
 from app.cuda_video import loopback, thermal_threshold
 from app.config import ROOT, configuration_directory, load_settings
 from app.video_media import digest
@@ -25,7 +25,7 @@ RESOLUTIONS = ((256, 144), (384, 224), (512, 288), (640, 368), (832, 480))
 WINDOWS = (5, 9, 17, 33, 65, 81)
 PROMPT = ('Repair the damaged area of the sailboat and lake scene. Preserve the original '
           'sailboat geometry, shoreline, horizon, colors and motion.')
-REVISION = 'fbed745c8d7d62573b099cd61fe51cb64b9b807e'
+REVISION = REFERENCE_REVISION
 RES_STAGE = {f'r{width}': (width, height) for width, height in RESOLUTIONS}
 STAGES = (*RES_STAGE, 'regional', *(f't{length}' for length in WINDOWS))
 RECOVERABLE = {'queued', 'uncertain', 'submitting'}
@@ -66,8 +66,12 @@ def stage_parameters(stage, resolution):
 
 
 def plan(stage, resolution, project, config, endpoint, models):
-    dimensions, start, length = stage_parameters(stage, resolution)
-    temporal = stage.startswith('t')
+    reference_run = stage in reference_benchmark.STAGES
+    if reference_run and resolution is not None:
+        raise ValueError('Phase 6F fixes reference benchmark resolution at r512')
+    base_stage = ('t81' if stage.startswith('confirm-') else 't33') if reference_run else stage
+    dimensions, start, length = stage_parameters(base_stage, 'r512' if reference_run else resolution)
+    temporal = base_stage.startswith('t')
     fixture = project/'fixtures'/('phase6e-temporal' if temporal else 'phase6c/stationary')
     manifest = fixture/'masks.json'
     reference = {'frames': {str(file.relative_to(fixture)): digest(file)
@@ -90,7 +94,21 @@ def plan(stage, resolution, project, config, endpoint, models):
                            context_padding=32, conditioning_mask_expansion=8 if regional else 0,
                            comfy_revision=REVISION, cuda_telemetry='http://127.0.0.1:18189',
                            cuda_min_available_mib=4096, cuda_max_paging_mib=2048, dry_run=True)
-    graph(components, ['pending']*length, *dimensions, 42, PROMPT, 20, ['pending']*length)
+    reference_origin = None
+    if reference_run:
+        args.name = f'phase6f-{stage}'
+        if stage != 'a':
+            arm = stage.rsplit('-', 1)[-1]
+            reference_origin = read(fixture/'references'/'references.json')[arm]
+            index, crop = reference_benchmark.ARMS[arm]
+            truth = fixture/'truth'/f'frame-{index:09d}.png'
+            args.reference_image = fixture/'references'/f'{arm}.png'
+            if (reference_origin['source_frame'] != index or reference_origin['crop'] != (list(crop) if crop else None)
+                    or digest(truth) != reference_origin['source_frame_sha256']
+                    or digest(args.reference_image) != reference_origin['sha256']):
+                raise ValueError('Reference fixture provenance does not match its source and crop')
+    graph(components, ['pending']*length, *dimensions, 42, PROMPT, 20, ['pending']*length,
+          reference='pending' if reference_origin else None)
     dry = json.loads(native_video.run(args, config, project, endpoint, 'cuda'))
     if dry['inference_skipped']:
         raise ValueError('Benchmark stage must contain repair masks')
@@ -102,6 +120,9 @@ def plan(stage, resolution, project, config, endpoint, models):
                 'prompt': PROMPT, 'model': model, 'components': components,
                 'comfy_revision': REVISION, 'frame_mapping': mapping,
                 'authoritative_masks': dry['authoritative_masks']}
+    if reference_origin:
+        expected['reference_image'] = dry['reference_image']
+        reference['conditioning_origin'] = reference_origin
     if regional:
         expected['regional_geometry'] = dry['geometry']
     return args, {'stage': stage, 'selected_resolution': resolution, 'spec': expected,
@@ -111,7 +132,7 @@ def plan(stage, resolution, project, config, endpoint, models):
 
 
 def verify_spec(job, spec, expected):
-    for key in expected.keys() | {'regional_geometry'}:
+    for key in expected.keys() | {'regional_geometry', 'reference_image'}:
         actual, wanted = spec.get(key), expected.get(key)
         if key == 'authoritative_masks':
             actual = [row['sha256'] for row in actual or []]
@@ -132,8 +153,9 @@ def verify(job, planned):
     def uploads(prefix):
         return [workflow[f'{prefix}{index}']['inputs']['image'] for index in range(length)]
 
+    reference_upload = workflow['reference']['inputs']['image'] if expected.get('reference_image') else None
     if workflow != graph(expected['components'], uploads('frame-'), *expected['dimensions'],
-                         42, PROMPT, 20, uploads('mask-frame-')):
+                         42, PROMPT, 20, uploads('mask-frame-'), reference=reference_upload):
         raise ValueError('Native workflow differs from the expected benchmark graph')
     if record.get('inference', {}).get('accelerator') != 'cuda' or not record.get('prompt_id'):
         raise ValueError('Baseline must be a submitted CUDA inference job')
@@ -147,6 +169,9 @@ def verify(job, planned):
 
 
 def previous_stages(stage, resolution):
+    if stage in reference_benchmark.STAGES:
+        return list(reference_benchmark.STAGES[:4]) if stage.startswith('confirm-') else list(
+            reference_benchmark.STAGES[:reference_benchmark.STAGES.index(stage)])
     if stage in RES_STAGE:
         return list(RES_STAGE)[:list(RES_STAGE).index(stage)]
     return [resolution] + (list(STAGES)[STAGES.index('t5'):STAGES.index(stage)]
@@ -229,6 +254,8 @@ def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, 
             if threshold != thermal_threshold(effective.get('max_temperature_c')):
                 raise ValueError('Resume requires the same thermal threshold as the existing attempt')
     else:
+        if stage == 'a' and reuse is None:
+            raise ValueError('Reference benchmark A requires verified reuse of the saved t33 baseline')
         if retry_failed:
             raise ValueError('No failed benchmark attempt exists to retry')
         reason = blocked(stage, planned['selected_resolution'], prior)
@@ -375,7 +402,7 @@ def report_stage(stage, receipt, output):
             raise ValueError(f'Reference asset changed: {name}')
     detail = output/stage
     regional_review.compare([job], detail, fixture/'truth',
-                            fixture/'foreground' if stage.startswith('t') else None,
+                            fixture/'foreground' if (fixture/'foreground').is_dir() else None,
                             methods=('poisson',))
     entries = read(detail/'results.json')['methods']
     elapsed = record.get('execution_seconds')
@@ -425,13 +452,14 @@ def chart(rows, title, horizontal):
             f'<text x="55" y="250">{horizontal} (0–{xmax:.2f})</text>{"".join(marks)}</svg>')
 
 
-def report(suite):
+def report(suite, reference_run=False):
+    stages = reference_benchmark.STAGES if reference_run else STAGES
     prior = receipts(suite)
     resolution = next((prior[s]['plan']['selected_resolution'] for s in STAGES
                        if s in prior and s.startswith('t')), None)
     output = Path(mkdtemp(prefix='snapshot-', dir=suite))
     results = {}
-    for stage in STAGES:
+    for stage in stages:
         if stage in prior:
             try:
                 results[stage] = report_stage(stage, prior[stage], output)
@@ -441,9 +469,19 @@ def report(suite):
                                           [*prior[stage].get('previous_attempts', []), prior[stage]]]
         else:
             selected = resolution or (prior.get('regional') or {}).get('plan', {}).get('selected_resolution')
-            reason = blocked(stage, selected, prior) if stage in RES_STAGE or selected else 'Choose a practical resolution'
+            reason = blocked(stage, selected, prior) if stage in RES_STAGE or selected or reference_run else 'Choose a practical resolution'
             results[stage] = {'status': 'blocked' if reason else 'ready', 'reason': reason}
-    native_video.write(output/'results.json', {'schema': 1, 'stages': results})
+    comparison = None
+    if reference_run:
+        matched = [Path(results[arm]['job']) for arm in ('a', *reference_benchmark.ARMS)
+                   if results[arm]['status'] == 'completed']
+        if matched:
+            fixture = Path(prior['a']['plan']['fixture'])
+            regional_review.compare(matched, output/'matched', fixture/'truth', fixture/'foreground',
+                                    methods=('poisson',), evaluation_indices=list(range(38, 43)))
+            comparison = 'matched/report.html'
+    native_video.write(output/'results.json', {'schema': 1, 'stages': results,
+                                              **({'matched_report': comparison} if reference_run else {})})
     table = []
     for stage, row in results.items():
         label = f'<a href="{row["report"]}">{stage}</a>' if 'report' in row else stage
@@ -457,17 +495,24 @@ def report(suite):
                    row.get('reason') or '']
         table.append('<tr><th>'+label+'</th>'+''.join(f'<td>{escape(str(value))}</td>' for value in columns)+'</tr>')
     charts = []
-    for title, stages in [('Resolution', (*RES_STAGE, 'regional')),
-                          ('Temporal window', tuple(s for s in STAGES if s.startswith('t')))]:
+    for title, stages in ([] if reference_run else [('Resolution', (*RES_STAGE, 'regional')),
+                          ('Temporal window', tuple(s for s in STAGES if s.startswith('t')))]):
         charts.extend(chart([results[s] for s in stages], f'{title} quality versus {axis}', axis)
                       for axis in ('backend seconds', 'VRAM GiB'))
+    title = 'Phase 6F reference conditioning' if reference_run else 'Phase 6E native video scaling'
+    review_link = '<p><a href="matched/report.html">Synchronized 33-frame comparison</a></p>' if comparison else ''
+    if reference_run:
+        review_link += ('<p>B uses the full scene at source frame 21. C crops the sailboat in frame 21. '
+                        'D uses the full scene at frame 60. These clean images come from the same synthetic scene '
+                        'and reveal its appearance, but are outside both the t33 window and evaluation frames '
+                        '38–42. Both source reference frames fall inside the optional t81 window.</p>')
     (output/'report.html').write_text(
-        '<!doctype html><html lang="en"><meta charset="utf-8"><title>Phase 6E native video scaling</title>'
+        f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{title}</title>'
         '<style>body{font:16px system-ui;margin:2rem}td,th{padding:.45rem;text-align:left}'
         'svg{max-width:100%}text{font-size:12px}circle{fill:#175da0}</style>'
-        '<h1>Phase 6E native video scaling</h1><a href="results.json">Machine-readable results</a>'
-        '<p>Stationary and temporal trials use different fixtures. Temporal scores use the same central five frames. '
-        'Review repair geometry and differences alongside temporal scores because blur can suppress variation.</p>'
+        f'<h1>{title}</h1><a href="results.json">Machine-readable results</a>{review_link}'
+        '<p>Temporal scores use the same central five frames. Review repair geometry and differences '
+        'alongside temporal scores because blur can suppress variation.</p>'
         '<table><tr><th>Stage</th><th>Canvas</th><th>Frames</th><th>Status</th><th>Raw MAE</th>'
         '<th>Poisson MAE</th><th>Backend seconds</th><th>Sampled VRAM GiB</th><th>Reason</th></tr>'
         + ''.join(table) + '</table>' + attempt_table(results) + ''.join(charts) + '</html>', encoding='utf-8')
@@ -476,13 +521,14 @@ def report(suite):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--reference-benchmark', action='store_true', help='Use the separate Phase 6F benchmark receipts')
     parser.add_argument('--models', type=Path, default=Path.home()/'ai-video-data/models')
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('prepare')
     commands.add_parser('report')
     for action in ('plan', 'run', 'postprocess'):
         command = commands.add_parser(action)
-        command.add_argument('stage', choices=STAGES)
+        command.add_argument('stage', choices=(*STAGES, *reference_benchmark.STAGES))
         if action in ('plan', 'run'):
             command.add_argument('--resolution', choices=RES_STAGE)
         if action == 'run':
@@ -494,22 +540,29 @@ def main():
             command.add_argument('--max-temperature-c', type=thermal_threshold,
                                  help='CUDA stop threshold, 83–85°C (default 83°C)')
     options = parser.parse_args()
+    if hasattr(options, 'stage') and ((options.stage in reference_benchmark.STAGES) != options.reference_benchmark):
+        parser.error('Choose a stage belonging to the selected benchmark suite')
     config = configuration_directory()
     settings = load_settings('pc-video', config_dir=config)
     profile = settings.profile
     if profile['device'] != 'cuda' or profile['inference_provider'] != 'comfyui':
         parser.error('Phase 6E requires the pc-video CUDA ComfyUI profile')
     project = settings.projects/'pvrs'
-    suite = project/'benchmarks'/'phase6e'
+    suite = project/'benchmarks'/('phase6f' if options.reference_benchmark else 'phase6e')
     try:
         with lock(suite):
             if options.action == 'prepare':
-                prepare = runpy.run_path(str(ROOT/'scripts/native-restoration-acceptance.py'))['prepare']
-                prepare(project/'fixtures')
-                scaling_fixture.prepare(project/'fixtures'/'phase6e-temporal')
+                fixture = project/'fixtures'/'phase6e-temporal'
+                if options.reference_benchmark:
+                    scaling_fixture.prepare(fixture)
+                    reference_benchmark.prepare(fixture)
+                else:
+                    prepare = runpy.run_path(str(ROOT/'scripts/native-restoration-acceptance.py'))['prepare']
+                    prepare(project/'fixtures')
+                    scaling_fixture.prepare(fixture)
                 print(suite)
             elif options.action == 'report':
-                print(report(suite))
+                print(report(suite, options.reference_benchmark))
             elif options.action == 'postprocess':
                 receipt = receipts(suite).get(options.stage)
                 if not receipt or receipt['status'] != 'completed':

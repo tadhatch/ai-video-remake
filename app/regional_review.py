@@ -151,7 +151,7 @@ def timeline(record, job):
     return [{**row, 'source_pts': str(Fraction(row['source_pts'])-origin)} for row in frames], base
 
 
-def compare(jobs, output, truth=None, annotation=None, methods=METHODS):
+def compare(jobs, output, truth=None, annotation=None, methods=METHODS, evaluation_indices=None):
     from html import escape
     from urllib.parse import quote
 
@@ -172,6 +172,7 @@ def compare(jobs, output, truth=None, annotation=None, methods=METHODS):
 
     panels = {}
     table = []
+    conditioning = []
     players = [('damaged source', base_job/'source.mp4')]
     if truth:
         refs = output/'reference-frames'
@@ -183,6 +184,13 @@ def compare(jobs, output, truth=None, annotation=None, methods=METHODS):
         players.append(('undamaged reference', output/'reference.mp4'))
     for job_index, (job, record) in enumerate(records):
         mapping = record['spec']['frame_mapping']
+        conditioning_reference = record['spec'].get('reference_image')
+        if conditioning_reference:
+            conditioning.append(
+                f'<figure><figcaption>{escape(job.name)} reference</figcaption>'
+                f'<img src="{link(job/"reference.png")}" alt="Processed conditioning reference">'
+                f'<details><summary>Preprocessing and hashes</summary>'
+                f'<pre>{escape(json.dumps(conditioning_reference, indent=2))}</pre></details></figure>')
         geometry = record['spec'].get('regional_geometry')
         if geometry is None:
             geometry = plan_geometry([pictures(job, i)[3] for i in range(len(mapping))],
@@ -201,7 +209,9 @@ def compare(jobs, output, truth=None, annotation=None, methods=METHODS):
             entry = {'label': label, 'geometry': geometry, 'backend_seconds': record.get('execution_seconds'),
                      'sampling_seconds': record.get('node_wall_seconds', {}).get('sample'),
                      'conditioning_seconds': record.get('node_wall_seconds', {}).get('condition'),
-                     'cpu_postprocessing_seconds': time, 'outside_mask_verified': True, 'frames': []}
+                     'decode_seconds': record.get('node_wall_seconds', {}).get('decode'),
+                     'cpu_postprocessing_seconds': time, 'outside_mask_verified': True, 'frames': [],
+                     'reference_image': conditioning_reference}
             history = job/'history.json'
             cached = [payload.get('nodes', []) for event, payload in
                       json.loads(history.read_text()).get('status', {}).get('messages', [])
@@ -217,6 +227,9 @@ def compare(jobs, output, truth=None, annotation=None, methods=METHODS):
                 validate_output(source, mask, restored)
                 if not mask.getbbox() and (directory/name).read_bytes() != (job/'source'/name).read_bytes():
                     raise ValueError('Unmasked PNG is not byte-identical')
+                if evaluation_indices is not None and row['index'] not in evaluation_indices:
+                    previous = None
+                    continue
                 basename = f"frame-{row['index']:09d}.png"
                 reference = read_source((truth/basename).read_bytes()) if truth else None
                 annotated = validate_mask(annotation/basename, source.size) if annotation else None
@@ -263,12 +276,14 @@ def compare(jobs, output, truth=None, annotation=None, methods=METHODS):
                 entry['temporal_means'][kind] = mean(values) if values else None
             table.append(entry)
     write_json(output/'results.json', {'reference': 'ground truth' if truth else 'unavailable',
-                                      'methods': table, 'frame_count': len(frames)})
+                                      'methods': table, 'frame_count': len(frames),
+                                      'evaluation_indices': evaluation_indices})
     videos = ''.join(f'<figure><figcaption>{escape(label)}</figcaption>'
                      f'<video controls muted playsinline src="{link(path)}"></video></figure>' for label, path in players)
     buttons = ''.join(f'<button type="button" data-frame="{index}" data-time="{float(Fraction(row["source_pts"]))}">'
-                      f'Frame {index}</button>' for index, row in enumerate(frames))
-    sections = ''.join(f'<section data-panel="{i}"{" hidden" if i else ""}>{"".join(rows)}</section>'
+                      f'Frame {row["index"]}</button>' for index, row in enumerate(frames) if index in panels)
+    initial_panel = next(iter(panels), None)
+    sections = ''.join(f'<section data-panel="{i}"{" hidden" if i != initial_panel else ""}>{"".join(rows)}</section>'
                        for i, rows in panels.items())
     raw = '''<!doctype html><html lang="en"><meta charset="utf-8"><title>Regional restoration review</title>
 <style>body{margin:2rem auto;padding:0 1rem;max-width:1250px;font:15px system-ui;color:#1d2b36;background:#f8fafc}
@@ -295,16 +310,21 @@ for (const button of document.querySelectorAll('button[data-frame]')) button.onc
     metric_rows = []
     for entry in table:
         quantities = (*[entry['spatial_means'][key] for key in ('mae', 'luminance_mae', 'chroma_mae',
-                                                               'boundary_mae', 'edge_magnitude_mae')],
+                                                               'boundary_mae', 'edge_magnitude_mae',
+                                                               'foreground_rgb_mae', 'background_rgb_mae')],
                       entry['temporal_means']['repaired to repaired'], entry['temporal_means']['repaired to original'],
-                      entry['backend_seconds'], entry['sampling_seconds'], entry['cpu_postprocessing_seconds'])
+                      entry['backend_seconds'], entry['conditioning_seconds'], entry['sampling_seconds'],
+                      entry['decode_seconds'], entry['cpu_postprocessing_seconds'])
         metric_rows.append(f'<tr><th>{escape(entry["label"])}</th>'
                            + ''.join(f'<td>{number(value)}</td>' for value in quantities) + '</tr>')
     metrics = ('<table><caption>Mean error and observed seconds</caption><thead><tr>'
                '<th>Variant</th><th>RGB</th><th>Luminance</th><th>Chroma</th><th>Boundary</th><th>Edges</th>'
-               '<th>Repair to repair</th><th>Repair to clean</th><th>Backend</th><th>Sampling</th><th>CPU</th>'
+               '<th>Foreground RGB</th><th>Background RGB</th><th>Repair to repair</th><th>Repair to clean</th>'
+               '<th>Backend</th><th>Conditioning</th><th>Sampling</th><th>Decode</th><th>CPU</th>'
                '</tr></thead><tbody>' + ''.join(metric_rows) + '</tbody></table>')
-    atomic_bytes(output/'report.html', (raw+metrics+f'<div class="panels">{videos}</div>'+buttons+sections+script).encode())
+    reference_panels = '<div class="panels">'+''.join(conditioning)+'</div>' if conditioning else ''
+    atomic_bytes(output/'report.html', (raw+metrics+f'<div class="panels">{videos}</div>'
+                                       +reference_panels+buttons+sections+script).encode())
     return output/'report.html'
 
 

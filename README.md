@@ -978,3 +978,25 @@ queue must be empty. The retry uses a separate attempt directory and preserves
 existing artifacts. New attempts default to an 83°C stop threshold.
 See the [Phase 6E.1 runbook](docker/comfyui-wan-cuda/README.md#phase-6e1-supervised-t65-retry)
 for recovery and offline reporting.
+
+## Native video roadmap and Phase 6F
+
+Phase 6E completed the 512×288 temporal ladder on Rasputin's RTX 2070 SUPER.
+At 12 FPS and 20 steps, extending t33 to t81 reduced raw masked RGB MAE
+from 12.14095 to 10.61221 and raw foreground MAE from 10.18169 to 8.81193.
+Raw temporal error went from 2.81676 to 2.91037, and backend time rose
+from 68.239 to 234.012 seconds. The t81 run sampled about 7.13 GiB of VRAM
+and 19.70 GiB of container RAM, with no paging growth and a peak of 76.9°C.
+Successful t65 and t81 runs used temporary supplemental physical cooling.
+These are feasibility measurements. Raw output is the current native
+reconstruction preference. Screened Poisson remains optional for seams and
+can reduce foreground fidelity or temporal consistency.
+
+Phase 6F evaluates one optional local visual reference at a fixed 33-frame
+window. The native `video-native` command accepts `--reference-image PATH`
+with the pinned ComfyUI revision. The backend trims the reference latent
+before decoding, and the client verifies the resulting frame sequence.
+The next acceptance step is a supervised comparison against the verified
+t33 baseline. An 81-frame confirmation requires a separate approval after
+the 33-frame comparisons. Inference and thermal defaults stay fixed.
+See the [Phase 6F WSL runbook](docker/comfyui-wan-cuda/README.md#phase-6f-reference-image-conditioning).
