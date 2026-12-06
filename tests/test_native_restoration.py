@@ -73,13 +73,13 @@ def test_resource_summary_distinguishes_peak_types():
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg tools required')
-@pytest.mark.parametrize('case', ('empty', 'empty-reference', 'intermittent', 'regional', 'stationary'))
+@pytest.mark.parametrize('case', ('empty', 'empty-reference', 'intermittent', 'regional', 'stationary', 'blocked'))
 def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
     from app import native_video
     module = runpy.run_path(str(ROOT/'scripts/native-restoration-acceptance.py'))
     project = tmp_path/'pvrs'
     module['prepare'](project/'fixtures')
-    fixture_case = {'regional': 'intermittent', 'empty-reference': 'empty'}.get(case, case)
+    fixture_case = {'regional': 'intermittent', 'empty-reference': 'empty', 'blocked': 'stationary'}.get(case, case)
     empty = fixture_case == 'empty'
     fixture = project/'fixtures'/'phase6c'/fixture_case
     model_names = {key: {'filename': key} for key in ('diffusion_models', 'text_encoders', 'vae')}
@@ -104,6 +104,9 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
 
         def idle(self):
             return True
+
+        def require_idle(self):
+            assert self.idle()
 
         def runtime(self):
             return {'devices': [{'type': 'cuda'}]}
@@ -165,6 +168,60 @@ def test_masked_job_end_to_end_without_inference(tmp_path, monkeypatch, case):
         with pytest.raises(ValueError, match='different inputs'):
             native_video.run(args, ROOT/'config', project, endpoint, 'cuda')
         args.reference_image.write_bytes(reference_bytes)
+    if case == 'blocked':
+        import httpx
+        from app import native_scaling as scaling
+
+        suite = project/'suite'
+        suite.mkdir()
+        args, plan = scaling.plan('r256', None, project, ROOT/'config', endpoint, tmp_path)
+        old = project/'native-video'/args.name
+        receipt_path = suite/'stage-r256.json'
+
+        def unavailable(_):
+            raise httpx.ConnectError('503 NVML unavailable')
+
+        def execute(**kwargs):
+            return scaling.execute('r256', suite, project, args, plan, ROOT/'config', endpoint, **kwargs)
+
+        monkeypatch.setattr(native_video, 'collect', unavailable)
+        with pytest.raises(httpx.ConnectError, match='NVML'):
+            execute()
+        initial = receipt_path.read_bytes()
+        original_job = (old/'job.json').read_bytes()
+        receipt = json.loads(initial)
+        assert receipt['status'] == 'blocked' and receipt['submission_attempted'] is False
+        assert json.loads(original_job)['status'] == 'blocked'
+        assert receipt['prompt_id'] is None and not calls
+        with pytest.raises(httpx.ConnectError, match='NVML'):
+            execute(retry_blocked=True)
+        assert receipt_path.read_bytes() == initial and not calls
+
+        monkeypatch.setattr(native_video, 'collect', lambda _: {})
+        monkeypatch.setattr(scaling, 'ComfyVideo', Client)
+
+        def busy(_):
+            raise ValueError('ComfyUI queue is active or ambiguous')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Client, 'require_idle', busy)
+            with pytest.raises(ValueError, match='queue is active'):
+                execute(retry_blocked=True)
+        assert receipt_path.read_bytes() == initial and not calls
+
+        job = execute(retry_blocked=True)
+        assert job.name == 'phase6e-r256-attempt-2' and len(calls) == 1
+        assert (old/'job.json').read_bytes() == original_job
+        result = json.loads(receipt_path.read_bytes())
+        assert result['status'] == 'completed' and result['attempt_number'] == 2
+        assert result['submission_attempted'] is True
+        archived = result['previous_attempts'][0]
+        assert archived['attempt_number'] == 1 and archived['reason'] == receipt['reason']
+        assert archived['submission_attempted'] is False
+        with pytest.raises(ValueError, match='completed benchmark'):
+            execute(retry_blocked=True)
+        assert execute() == job and len(calls) == 1
+        return
     if case == 'stationary':
         from app import native_scaling as scaling
         args, planned = scaling.plan('r256', None, project, ROOT/'config', endpoint, tmp_path)

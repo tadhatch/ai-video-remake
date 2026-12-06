@@ -269,3 +269,81 @@ def test_retry_cli_excludes_other_modes(other):
                              'r512', '--approve', '--retry-failed', other, *extra],
                             capture_output=True, text=True)
     assert result.returncode == 2 and 'not allowed with argument' in result.stderr
+
+
+@pytest.mark.parametrize('variant', ['eligible', 'workflow', 'submitted', 'pending', 'uncertain',
+                                     'backend-id', 'outputs', 'tampered-reference', 'changed-guard'])
+def test_blocked_retry_legacy_reference_evidence(tmp_path, monkeypatch, variant):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    job = tmp_path/'native-video'/'phase6f-b'
+    job.mkdir(parents=True)
+    args = SimpleNamespace(cuda_telemetry='http://127.0.0.1:18189', cuda_min_available_mib=4096,
+                           cuda_max_paging_mib=2048)
+    png = b'processed reference'
+    reference = {'processed_sha256': sha256(png).hexdigest()}
+    (job/'reference.png').write_bytes(png)
+    cuda = native_video.cuda_configuration(args, 83)
+    spec = {'seed': 42, 'reference_image': reference}
+    state = {'status': 'preparing', 'spec': {**spec, 'backend': ENDPOINT, 'cuda_telemetry': cuda}}
+    receipt = {'status': 'blocked', 'prompt_id': None, 'plan': {'spec': spec}, 'job': str(job),
+               'attempt_number': 1, 'reason': 'NVML unavailable'}
+    if variant == 'workflow':
+        (job/'workflow.json').write_text('{}')
+    elif variant == 'submitted':
+        state['submission_attempted'] = True
+    elif variant in ('pending', 'uncertain'):
+        state['status'] = 'submitting' if variant == 'pending' else 'uncertain'
+    elif variant == 'backend-id':
+        state['inference'] = {'job_id': 'unknown-run'}
+    elif variant == 'outputs':
+        (job/'comparison.mp4').write_bytes(b'completed output')
+    elif variant == 'tampered-reference':
+        (job/'reference.png').write_bytes(b'tampered')
+    native_video.write(job/'job.json', state)
+    checks = []
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def require_idle(self):
+            checks.append('queue')
+
+    monkeypatch.setattr(scaling, 'ComfyVideo', lambda _: Client())
+    monkeypatch.setattr(native_video, 'cuda_preflight', lambda _: checks.append('telemetry'))
+    threshold = 85 if variant == 'changed-guard' else 83
+    if variant == 'eligible':
+        result = scaling.retry_blocked_attempt(receipt, state, job, ENDPOINT, threshold, args)
+        assert result['job'].endswith('phase6f-b-attempt-2')
+        assert 'legacy preparing' in result['previous_attempts'][0]['retry_evidence']
+        assert checks == ['telemetry', 'queue']
+    else:
+        with pytest.raises(ValueError):
+            scaling.retry_blocked_attempt(receipt, state, job, ENDPOINT, threshold, args)
+        assert not checks
+    assert scaling.read(job/'job.json') == state
+    assert not job.with_name('phase6f-b-attempt-2').exists()
+
+
+@pytest.mark.parametrize('reference', [False, True])
+def test_error_names_selected_suite(monkeypatch, tmp_path, capsys, reference):
+    import sys
+    from types import SimpleNamespace
+
+    args = ['native_scaling'] + (['--reference-benchmark'] if reference else []) + ['report']
+    monkeypatch.setattr(sys, 'argv', args)
+    monkeypatch.setattr(scaling, 'load_settings', lambda *args, **kw: SimpleNamespace(
+        profile={'device': 'cuda', 'inference_provider': 'comfyui'}, projects=tmp_path))
+
+    def error(*_):
+        raise ValueError('example error')
+
+    monkeypatch.setattr(scaling, 'report', error)
+    with pytest.raises(SystemExit):
+        scaling.main()
+    assert capsys.readouterr().err == ('Phase 6F' if reference else 'Phase 6E') + ': example error\n'

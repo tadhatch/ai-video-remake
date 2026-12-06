@@ -779,3 +779,62 @@ C and D have separate approvals, `run6f run c --approve` and
 `run6f run d --approve`. After reviewing all 33-frame arms, the matching
 `confirm-b`, `confirm-c` or `confirm-d` stage can be planned separately.
 Run a confirmation only with explicit approval for that 81-frame workload.
+
+### Phase 6F.1 recover a job blocked before submission
+
+Use `--retry-blocked` for a verified pre-submission block in either benchmark
+suite. Keep `--resume` for reconciling a known prompt ID and `--retry-failed`
+for a verified terminal backend failure. These options are mutually exclusive.
+The blocked retry keeps the same plan, original guard settings and endpoint.
+It rechecks CUDA telemetry and the queue before allocating an attempt and
+again before submitting. The old attempt stays in its original directory,
+and its receipt is archived in the stage's attempt history.
+
+For the original arm B NVML failure, the benchmark receipt alone is
+insufficient. The new CLI also checks the original native job receipt.
+The legacy runner wrote `preparing` before preflight and atomically recorded
+`submitting` before contacting the prompt endpoint. For this legacy reference
+attempt to qualify, the native job must still be `preparing`, with no prompt
+or provider job ID, and its directory must contain exactly `job.json` and
+`reference.png`. The reference hash, original plan and guard settings must
+match. A workflow, additional artifacts, or a missing receipt blocks this
+legacy path. There is no migration or hand-edit step.
+
+On Rasputin, keep the existing container and Windows telemetry helper running.
+Use these read-only checks before approving the retry:
+
+```bash
+cd /home/tad/ai-video-remake
+git switch main
+git pull --ff-only origin main
+export COMFY_URL=http://127.0.0.1:18188
+.venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+from app.config import configuration_directory, projects_directory
+
+configuration_directory()
+project = projects_directory() / 'pvrs'
+stage = json.loads((project / 'benchmarks/phase6f/stage-b.json').read_text())
+job_dir = Path(stage['job'])
+job = json.loads((job_dir / 'job.json').read_text())
+print('Benchmark status:', stage['status'])
+print('Native status:', job['status'])
+print('Prompt IDs:', stage.get('prompt_id'), job.get('prompt_id'))
+print('Native submission marker:', job.get('submission_attempted', 'legacy'))
+print('Native artifacts:', sorted(path.name for path in job_dir.iterdir()))
+PY
+curl -fsS "$COMFY_URL/queue" | .venv/bin/python -m json.tool
+curl -fsS http://127.0.0.1:18189/resources | .venv/bin/python -m json.tool
+```
+
+If the evidence and readiness checks match, explicitly authorize one arm B
+submission:
+
+```bash
+.venv/bin/python -m app.native_scaling --reference-benchmark \
+  --models /home/tad/ai-video-data/models run b --approve --retry-blocked
+```
+
+If the CLI refuses recovery, leave both receipts untouched and review its
+reason. A missing prompt ID alone cannot authorize another submission.

@@ -171,7 +171,7 @@ def watch(client, prompt_id, timeout, pid, job, samples, cuda=None):
 
 
 def submit_once(client, workflow, state, persist, client_id=None, previous_prompt_ids=()):
-    state['status'] = 'submitting'
+    state.update(status='submitting', submission_attempted=True)
     persist()
     try:
         prompt_id = client.submit(workflow, client_id=client_id) if client_id else client.submit(workflow)
@@ -221,6 +221,23 @@ def complete_masked(job, state, length):
     state.update(status='completed', outside_mask_verified=True)
 
 
+def cuda_configuration(args, temperature):
+    available, paging = args.cuda_min_available_mib, args.cuda_max_paging_mib
+    if not args.cuda_telemetry or not available or available < 256 or not paging or paging < 1:
+        raise ValueError('CUDA requires a loopback telemetry endpoint and capacity-based memory and paging limits')
+    return {'url': loopback(args.cuda_telemetry),
+            'limits': {'min_available_bytes': available*2**20, 'max_paging_growth_bytes': paging*2**20,
+                       'min_free_bytes': STOP['minimum_free_bytes'], 'max_temperature_c': temperature}}
+
+
+def cuda_preflight(cuda, initial=None):
+    sample = collect(cuda['url'])
+    reason = limit_reason(sample, sample if initial is None else initial, cuda['limits'])
+    if reason:
+        raise ValueError(reason)
+    return sample
+
+
 def run(args, config, project, endpoint, device='mps'):
     endpoint = loopback(endpoint)
     cuda = None
@@ -237,12 +254,7 @@ def run(args, config, project, endpoint, device='mps'):
     if not masked and (regional_options or planning or padding != 32):
         raise ValueError('Regional planning and expansion require a mask manifest')
     if not planning and device == 'cuda':
-        available, paging = args.cuda_min_available_mib, args.cuda_max_paging_mib
-        if not args.cuda_telemetry or not available or available < 256 or not paging or paging < 1:
-            raise ValueError('CUDA requires a loopback telemetry endpoint and capacity-based memory and paging limits')
-        cuda = {'url': loopback(args.cuda_telemetry),
-                  'limits': {'min_available_bytes': available*2**20, 'max_paging_growth_bytes': paging*2**20,
-                             'min_free_bytes': STOP['minimum_free_bytes'], 'max_temperature_c': temperature}}
+        cuda = cuda_configuration(args, temperature)
     elif not planning and (device != 'mps' or not args.backend_pid or args.backend_pid < 1):
         raise ValueError('The Mac MPS profile requires its local backend PID')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,48}', args.name):
@@ -342,7 +354,7 @@ def run(args, config, project, endpoint, device='mps'):
         if not state.get('prompt_id') or state['status'] in {'failed', 'corrupt'}:
             raise ValueError('Existing attempt requires review before another submission')
     else:
-        state = {'spec': spec, 'status': 'preparing',
+        state = {'spec': spec, 'status': 'preparing', 'submission_attempted': False,
                  'inference': {'provider': ComfyVideo.provider, 'model': model,
                                'execution_location': 'local-workstation', 'accelerator': device}, 'resource_limits': STOP, 'storage_preflight': space}
         root.mkdir(exist_ok=True)
@@ -382,10 +394,13 @@ def run(args, config, project, endpoint, device='mps'):
     samples_path = job/'resources.json'
     samples = json.loads(samples_path.read_text())['samples'] if samples_path.exists() else []
     if cuda:
-        first = collect(cuda['url'])
-        reason = limit_reason(first, first, cuda['limits'])
-        if reason:
-            raise ValueError(reason)
+        try:
+            first = cuda_preflight(cuda)
+        except (ValueError, httpx.HTTPError) as error:
+            if state.get('submission_attempted') is False:
+                state.update(status='blocked', error=str(error))
+                persist()
+            raise
     else:
         first = sample_resource(args.backend_pid, job)
         if any(first[key] is None for key in ('rss_bytes', 'swap_used_bytes', 'pressure_level')):
@@ -440,8 +455,12 @@ def run(args, config, project, endpoint, device='mps'):
             samples = [first]
             observer = observe(endpoint.rstrip('/'), str(uuid.uuid4()), job)
             previous_prompt_ids = getattr(args, 'previous_prompt_ids', ())
-            if previous_prompt_ids:
-                client.terminal_failure(previous_prompt_ids[-1])
+            failed_prompt = getattr(args, 'retry_failed_prompt_id', None)
+            if failed_prompt:
+                client.terminal_failure(failed_prompt)
+            if getattr(args, 'retry_blocked_attempt', False):
+                client.require_idle()
+                samples.append(cuda_preflight(cuda, first))
             submit_once(client, workflow, state, persist, observer, previous_prompt_ids)
         try:
             history = client.completed(state['prompt_id']) if recovering else None

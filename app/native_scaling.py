@@ -1,4 +1,4 @@
-"""Run and review one approved Phase 6E native video benchmark stage at a time."""
+"""Run and review one approved native video benchmark stage at a time."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -50,7 +50,7 @@ def lock(suite):
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise ValueError('Another Phase 6E command is active') from error
+            raise ValueError('Another command for this benchmark suite is active') from error
         yield
 
 
@@ -197,37 +197,82 @@ def receipts(suite):
     return {path.stem[6:]: read(path) for path in suite.glob('stage-*.json')}
 
 
-def retry_attempt(receipt, state, native_job, endpoint, threshold):
+def original_attempt(receipt, state, native_job, endpoint):
     job = Path(receipt['job'])
+    if job.parent != native_job.parent or job.resolve() != job or (job/'job.json').is_symlink():
+        raise ValueError('Previous attempt must be inside the native-video directory')
+    verify_spec(job, state['spec'], receipt['plan']['spec'])
+    if state['spec'].get('backend') != loopback(endpoint):
+        raise ValueError('Retry must verify the original ComfyUI endpoint')
+    return job
+
+
+def retry_attempt(receipt, state, native_job, endpoint, threshold):
     prompt_id = state.get('prompt_id')
     if (receipt['status'] != 'failed' or state.get('status') != 'failed'
             or not isinstance(prompt_id, str) or not prompt_id
             or (receipt.get('prompt_id') and receipt['prompt_id'] != prompt_id)):
         raise ValueError('Retry requires a recorded failed attempt with a known prompt ID')
-    if job.parent != native_job.parent or job.resolve() != job:
-        raise ValueError('Previous attempt must be inside the native-video directory')
-    verify_spec(job, state['spec'], receipt['plan']['spec'])
-    local_endpoint = loopback(endpoint)
-    if state['spec'].get('backend') != local_endpoint:
-        raise ValueError('Retry must verify the original ComfyUI endpoint')
+    job = original_attempt(receipt, state, native_job, endpoint)
     try:
-        with ComfyVideo(local_endpoint) as client:
+        with ComfyVideo(loopback(endpoint)) as client:
             history = client.terminal_failure(prompt_id)
     except (httpx.HTTPError, RuntimeError) as error:
         raise ValueError(f'Cannot verify terminal failure with ComfyUI: {error}') from error
+    return next_attempt(receipt, job, native_job, threshold,
+                        {'prompt_id': prompt_id, 'terminal_backend_history': history})
+
+
+def retry_blocked_attempt(receipt, state, native_job, endpoint, threshold, args):
+    if (receipt['status'] != 'blocked' or state.get('status') not in {'preparing', 'blocked'}
+            or receipt.get('reused') or receipt.get('prompt_id') is not None or state.get('prompt_id') is not None
+            or state.get('inference', {}).get('job_id') is not None or 'outputs' in state
+            or receipt.get('submission_attempted') is True):
+        raise ValueError('Blocked retry requires an attempt with no submission or completed outputs')
+    job = original_attempt(receipt, state, native_job, endpoint)
+    artifacts = {path.name for path in job.iterdir()}
+    if artifacts & {'history.json', 'resources.json', 'resource-summary.json', 'generated', 'model-generated',
+                    'generated.mp4', 'restored-lossless.mp4', 'comparison.mp4', 'report.html', 'regional-variants'}:
+        raise ValueError('Previous native artifacts indicate execution or published outputs')
+    if state.get('submission_attempted') is False:
+        evidence = 'native job receipt recorded submission_attempted=false'
+    elif ('submission_attempted' not in state and 'submission_attempted' not in receipt
+          and state['status'] == 'preparing' and not state.get('workflow_sha256')
+          and not artifacts - {'job.json', 'reference.png'}):
+        # Older jobs atomically recorded submitting before POST. The initial telemetry check
+        # ran after reference preparation and before workflow creation or any backend call.
+        evidence = 'legacy preparing receipt and initial preflight artifacts only'
+        reference = state['spec'].get('reference_image')
+        expected_artifacts = {'job.json', 'reference.png'} if reference else {'job.json'}
+        if (artifacts != expected_artifacts or (reference and (
+                (job/'reference.png').is_symlink()
+                or digest(job/'reference.png') != reference['processed_sha256']))):
+            raise ValueError('Legacy attempt is missing initial preflight evidence')
+    else:
+        raise ValueError('No durable evidence that submission was never attempted')
+    cuda = native_video.cuda_configuration(args, threshold)
+    if state['spec'].get('cuda_telemetry') != cuda:
+        raise ValueError('Blocked retry requires the original resource guard settings, including the thermal threshold')
+    native_video.cuda_preflight(cuda)
+    with ComfyVideo(loopback(endpoint)) as client:
+        client.require_idle()
+    return next_attempt(receipt, job, native_job, threshold, {'retry_evidence': evidence})
+
+
+def next_attempt(receipt, job, native_job, threshold, evidence):
     number = receipt.get('attempt_number', 1) + 1
     new_job = native_job.with_name(f'{native_job.name}-attempt-{number}')
     if new_job.exists() or new_job.is_symlink():
         raise ValueError('Retry attempt directory already exists')
     previous = {key: value for key, value in receipt.items() if key not in ('plan', 'previous_attempts')}
-    previous.update(prompt_id=prompt_id, attempt_number=number-1, terminal_backend_history=history,
-                    job_sha256=digest(job/'job.json'))
+    previous.update(attempt_number=number-1, job_sha256=digest(job/'job.json'), **evidence)
     return {'plan': receipt['plan'], 'job': str(new_job), 'reused': False,
             'attempt_number': number, 'max_temperature_c': threshold, 'started_epoch': time.time(),
             'previous_attempts': [*receipt.get('previous_attempts', []), previous]}
 
 
-def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, resume=False, retry_failed=False):
+def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, resume=False,
+            retry_failed=False, retry_blocked=False):
     prior = receipts(suite)
     receipt = prior.get(stage)
     path = suite/f'stage-{stage}.json'
@@ -238,7 +283,7 @@ def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, 
             raise ValueError('Existing benchmark receipt has a fixed plan and job')
         job = Path(receipt['job'])
         if receipt['status'] == 'completed':
-            if retry_failed:
+            if retry_failed or retry_blocked:
                 raise ValueError('A completed benchmark cannot be retried')
             completed_job(receipt)
             return job
@@ -246,18 +291,25 @@ def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, 
         if retry_failed:
             receipt = retry_attempt(receipt, native_receipt, native_job, endpoint, threshold)
             job = Path(receipt['job'])
+        elif retry_blocked:
+            receipt = retry_blocked_attempt(receipt, native_receipt, native_job, endpoint, threshold, args)
+            job = Path(receipt['job'])
         else:
             recoverable = native_receipt.get('prompt_id') and native_receipt.get('status') in RECOVERABLE
             if not resume or not (native_receipt.get('status') == 'completed' or recoverable):
-                raise ValueError('Stage requires manual review. No new submission is permitted')
+                hint = {'blocked': ' Use --retry-blocked for a verified pre-submission block.',
+                        'failed': ' Use --retry-failed for a verified terminal backend failure.'}.get(receipt['status'], '')
+                if recoverable:
+                    hint = ' Use --resume to reconcile the known prompt ID.'
+                raise ValueError('Stage requires manual review. No new submission is permitted.' + hint)
             effective = native_receipt.get('spec', {}).get('cuda_telemetry', {}).get('limits', {})
             if threshold != thermal_threshold(effective.get('max_temperature_c')):
                 raise ValueError('Resume requires the same thermal threshold as the existing attempt')
     else:
         if stage == 'a' and reuse is None:
             raise ValueError('Reference benchmark A requires verified reuse of the saved t33 baseline')
-        if retry_failed:
-            raise ValueError('No failed benchmark attempt exists to retry')
+        if retry_failed or retry_blocked:
+            raise ValueError('No failed or blocked benchmark attempt exists to retry')
         reason = blocked(stage, planned['selected_resolution'], prior)
         if reason:
             raise ValueError(reason)
@@ -283,18 +335,27 @@ def execute(stage, suite, project, args, planned, config, endpoint, reuse=None, 
         if not receipt['reused']:
             attempt_args = SimpleNamespace(**vars(args))
             attempt_args.name = job.name
-            attempt_args.previous_prompt_ids = tuple(item['prompt_id'] for item in receipt.get('previous_attempts', []))
+            previous = receipt.get('previous_attempts', [])
+            attempt_args.previous_prompt_ids = tuple(item['prompt_id'] for item in previous if item.get('prompt_id'))
+            attempt_args.retry_failed_prompt_id = previous[-1]['prompt_id'] if retry_failed else None
+            attempt_args.retry_blocked_attempt = retry_blocked
             attempt_args.dry_run = False
             native_video.run(attempt_args, config, project, endpoint, 'cuda')
         record = verify(job, planned)
     except (Exception, KeyboardInterrupt) as error:
         state = read(job/'job.json') if (job/'job.json').exists() else {}
         status = state.get('status')
+        if status == 'submitting':
+            status = 'uncertain'
+        if 'submission_attempted' in state:
+            receipt['submission_attempted'] = state['submission_attempted']
         receipt.update(status=status if status in {'failed', 'corrupt', 'uncertain'} else 'blocked',
                        reason=str(error) or type(error).__name__, prompt_id=state.get('prompt_id'),
                        finished_epoch=time.time())
         native_video.write(path, receipt)
         raise
+    if 'submission_attempted' in record:
+        receipt['submission_attempted'] = record['submission_attempted']
     receipt.update(status='completed', job_sha256=digest(job/'job.json'), prompt_id=record['prompt_id'],
                    finished_epoch=time.time())
     native_video.write(path, receipt)
@@ -537,16 +598,18 @@ def main():
             mode.add_argument('--reuse', type=Path)
             mode.add_argument('--resume', action='store_true')
             mode.add_argument('--retry-failed', action='store_true')
+            mode.add_argument('--retry-blocked', action='store_true')
             command.add_argument('--max-temperature-c', type=thermal_threshold,
                                  help='CUDA stop threshold, 83–85°C (default 83°C)')
     options = parser.parse_args()
+    phase = 'Phase 6F' if options.reference_benchmark else 'Phase 6E'
     if hasattr(options, 'stage') and ((options.stage in reference_benchmark.STAGES) != options.reference_benchmark):
         parser.error('Choose a stage belonging to the selected benchmark suite')
     config = configuration_directory()
     settings = load_settings('pc-video', config_dir=config)
     profile = settings.profile
     if profile['device'] != 'cuda' or profile['inference_provider'] != 'comfyui':
-        parser.error('Phase 6E requires the pc-video CUDA ComfyUI profile')
+        parser.error(f'{phase} requires the pc-video CUDA ComfyUI profile')
     project = settings.projects/'pvrs'
     suite = project/'benchmarks'/('phase6f' if options.reference_benchmark else 'phase6e')
     try:
@@ -577,10 +640,11 @@ def main():
                 else:
                     args.max_temperature_c = options.max_temperature_c
                     job = execute(options.stage, suite, project, args, planned, config,
-                                  settings.comfy_url, options.reuse, options.resume, options.retry_failed)
+                                  settings.comfy_url, options.reuse, options.resume, options.retry_failed,
+                                  options.retry_blocked)
                     print(job)
-    except (OSError, ValueError, KeyError, RuntimeError) as error:
-        parser.exit(1, f'Phase 6E: {error}\n')
+    except (OSError, ValueError, KeyError, RuntimeError, httpx.HTTPError) as error:
+        parser.exit(1, f'{phase}: {error}\n')
 
 
 if __name__ == '__main__':

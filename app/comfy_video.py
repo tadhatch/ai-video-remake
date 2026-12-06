@@ -31,15 +31,15 @@ class ComfyVideo(ComfyClient):
         if len(running) == 1 and running[0][1] == job_id:
             self.http.post('interrupt', json={'prompt_id': job_id}).raise_for_status()
 
+    def require_idle(self):
+        queue = self._json('GET', 'queue')
+        if not isinstance(queue, dict) or any(queue.get(key) != []
+                                               for key in ('queue_running', 'queue_pending')):
+            raise ValueError('ComfyUI queue is active or ambiguous')
+
     def terminal_failure(self, prompt_id):
         """Require live, prompt-correlated evidence and a strictly idle queue."""
-        def require_idle():
-            queue = self._json('GET', 'queue')
-            if not isinstance(queue, dict) or any(queue.get(key) != []
-                                                   for key in ('queue_running', 'queue_pending')):
-                raise ValueError('ComfyUI queue is active or ambiguous')
-
-        require_idle()
+        self.require_idle()
         entries = self._json('GET', f'history/{prompt_id}')
         history = entries.get(prompt_id) if isinstance(entries, dict) else None
         status = history.get('status') if isinstance(history, dict) else None
@@ -60,7 +60,7 @@ class ComfyVideo(ComfyClient):
                 failure = message
         if failure is None:
             raise ValueError('ComfyUI terminal failure event is missing')
-        require_idle()
+        self.require_idle()
         return history
 
     def validate(self, workflow):

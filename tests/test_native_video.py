@@ -43,8 +43,13 @@ def test_pinned_configuration_and_graph():
 def test_submit_persists_state_and_uncertainty():
     state, history = {}, []
     persist = lambda: history.append(dict(state))
-    submit_once(SimpleNamespace(submit=lambda _: 'abc'), {}, state, persist)
-    assert history == [{'status': 'submitting'}, {'status': 'queued', 'prompt_id': 'abc', 'inference': {'job_id': 'abc'}}]
+    def submit(_):
+        assert history[-1] == {'status': 'submitting', 'submission_attempted': True}
+        return 'abc'
+
+    submit_once(SimpleNamespace(submit=submit), {}, state, persist)
+    assert history[-1] == {'status': 'queued', 'submission_attempted': True,
+                           'prompt_id': 'abc', 'inference': {'job_id': 'abc'}}
 
     def lost(_):
         raise httpx.ReadTimeout('acknowledgement lost')
@@ -53,6 +58,7 @@ def test_submit_persists_state_and_uncertainty():
     with pytest.raises(httpx.ReadTimeout):
         submit_once(SimpleNamespace(submit=lost), {}, state, persist)
     assert history[-1]['status'] == 'uncertain' and 'prompt_id' not in history[-1]
+    assert history[-1]['submission_attempted'] is True
 
 
 def test_resource_gate_and_frame_validation(tmp_path):
