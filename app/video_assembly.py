@@ -262,7 +262,7 @@ def comparison_crop(frames, dimensions, magnify):
     return left, top, right, bottom
 
 
-def build_assembly(manifest, source, settings):
+def build_assembly(manifest, source, settings, *, original_only=False):
     rows = list(manifest.rows())
     if not rows:
         raise ValueError('Video manifest has no frames')
@@ -290,13 +290,20 @@ def build_assembly(manifest, source, settings):
         raise ValueError('H.264 previews require 8-bit SDR RGB frames without alpha. Use the lossless master.')
     base = manifest.time_base
     final, basis = final_duration(rows, stream, base)
-    repair_key = (manifest.setting('last_repair') or {}).get('key')
+    repair_key = None if original_only else (manifest.setting('last_repair') or {}).get('key')
     frames = []
     for index, row in enumerate(rows):
         if row['frame_index'] != index:
             raise ValueError('Frame manifest contains a missing frame index')
-        original, selected, selected_sha, state, reason, mask, variant, variant_sha = frame_paths(
-            manifest, row, settings, repair_key)
+        if original_only:
+            if row['extraction_status'] != 'extracted' or not valid_frame(manifest, row):
+                raise ValueError(f'{row["frame_id"]}: original extracted PNG is missing or corrupt')
+            original = selected = manifest.artifact(row['frame_path'])
+            selected_sha = row['frame_sha256']
+            state, reason, mask, variant, variant_sha = 'skipped', None, None, None, None
+        else:
+            original, selected, selected_sha, state, reason, mask, variant, variant_sha = frame_paths(
+                manifest, row, settings, repair_key)
         duration = (row['duration_ticks'] * base if row['duration_ticks'] and row['duration_ticks'] > 0
                     else (rows[index+1]['pts'] - row['pts']) * base if index + 1 < len(rows) else final)
         frames.append(Frame(index, row['pts'] * base, duration, original, row['frame_sha256'],

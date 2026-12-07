@@ -1041,3 +1041,10 @@ See the [Phase 7A planning runbook](docs/phase7a-long-video-planning.md) for
 commands, acceptance results, and the proposed execution gate. Phase 6F
 reference conditioning and Phase 6I combined Wan quality evaluation still
 need live validation on Rasputin.
+
+## Phase 7B.1 simulated execution
+
+The [multi-window simulation runbook](docs/phase7b1-multi-window-execution.md)
+covers independent window receipts, failure and recovery, overlap candidate
+inspection, verified assembly, and the Rasputin preflight for Phase 7B.2.
+The simulation CLI has no live backend transport.
