@@ -224,3 +224,45 @@ def test_extraction_preserves_alpha_and_uses_16_bit_png_for_deep_source(project,
     if not deep:
         with Image.open(frame) as decoded:
             assert decoded.getpixel((0, 0)) == (130, 101, 52, 75)
+
+
+def test_long_video_cli_validates_source_masks_and_publication(project, monkeypatch, capsys):
+    import httpx
+    from app.long_video_cli import main as long_video
+
+    cli, init = project
+    source, masks, location = init()
+    original = digest(source)
+    monkeypatch.setattr(httpx.Client, 'send', lambda *a, **kw: pytest.fail('Planning attempted a backend request'))
+
+    def plan_cmd(*args):
+        long_video([str(arg) for arg in args])
+        return json.loads(capsys.readouterr().out)
+
+    args = ('plan', 'pvrs', 'fixture', '--prompt', 'Restore the damaged foreground')
+    pending = plan_cmd(*args, '--dry-run')['plan']
+    assert pending['status'] == 'blocked'
+    assert not (location / 'long-video-plans').exists()
+    cli('video-analyze', 'pvrs', 'fixture', '--all', '--masks', masks)
+    published = plan_cmd(*args)
+    path = Path(published['path'])
+    original_plan = path.read_bytes()
+    assert plan_cmd(*args)['path'] == str(path)
+    assert path.read_bytes() == original_plan
+    assert plan_cmd(*args, '--strategy', 'damage-aware')['plan_hash'] != published['plan_hash']
+    assert plan_cmd('validate', path)['valid']
+    assert plan_cmd('windows', path)[0]['padding_frames'] == 3
+    assert plan_cmd('estimate', path)['source_frames'] == 6
+    owner = plan_cmd('owner', path, 0)
+    assert owner['owner'] == 'source-png'
+    assert digest(location / owner['expected_artifact']) == json.loads(original_plan)['plan']['frames'][0]['frame_sha256']
+    report = Path(plan_cmd('report', path)['report'])
+    assert 'Source timeline and ownership' in report.read_text()
+    assert digest(source) == original
+    stored = json.loads(original_plan)['plan']['frames'][1]
+    approved_mask = location / stored['mask_path']
+    Image.new('L', (160, 96), 42).save(approved_mask)
+    with pytest.raises(SystemExit, match='2'):
+        long_video(['validate', str(path)])
+    assert 'masks or planning rules have changed' in capsys.readouterr().err
+    assert plan_cmd(*args, '--dry-run')['plan']['frames'][1]['mask_state'] == 'unknown'

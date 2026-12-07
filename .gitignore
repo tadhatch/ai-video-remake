@@ -51,3 +51,6 @@ output/
 *.pfx
 job.json
 job.yaml
+
+# Local long-video plans contain source paths, prompts and mask provenance
+**/videos/*/long-video-plans/

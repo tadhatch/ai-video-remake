@@ -1030,3 +1030,14 @@ autonomous repair planning gated. Phase 6H.1 benchmarks spatial and
 temporal corrections over saved Mac repairs and authored controls.
 See the [adaptive compositing results](docs/phase6h1-adaptive-compositing.md)
 for the relative-band candidate and the remaining native comparison.
+
+## Phase 7A offline long-video planning
+
+Use an existing video inventory and its authoritative masks to compare fixed-grid
+and damage-aware Wan windows. The planner records exact source timestamps,
+model slots and padding, scene cuts, repair candidates, and a single output
+owner per frame. It runs locally on the Mac and requires no model or backend.
+See the [Phase 7A planning runbook](docs/phase7a-long-video-planning.md) for
+commands, acceptance results, and the proposed execution gate. Phase 6F
+reference conditioning and Phase 6I combined Wan quality evaluation still
+need live validation on Rasputin.

@@ -84,12 +84,15 @@ class Manifest:
 
     @classmethod
     @contextmanager
-    def open(cls, directory):
+    def open(cls, directory, *, readonly=False):
         path = directory / 'manifest.sqlite3'
         if not path.is_file() or path.is_symlink():
             raise ValueError(f'Video manifest does not exist: {path}')
-        with closing(sqlite3.connect(path)) as db:
+        connection = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) if readonly else sqlite3.connect(path)
+        with closing(connection) as db:
             if db.execute('PRAGMA user_version').fetchone()[0] != SCHEMA:
+                if readonly:
+                    raise ValueError('Update the video inventory with video-status before read-only planning')
                 migrate(db, directory.name)
             yield cls(directory, db)
 
