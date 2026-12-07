@@ -1018,3 +1018,9 @@ Phase 6G.3 evaluates application-owned evidence IDs, separate observation
 and reasoning passes, and reviewer-gated prompt wording. The synthetic
 benchmark stays local, with production generation still independent.
 See the [evidence-grounding results](docs/phase6g3-evidence-grounding.md).
+
+Phase 6G.4 adds independent local image observations and CPU motion,
+scene-cut and correspondence measurements for supervised review. The
+synthetic benchmark supports optional scene description and prompt
+assistance. Autonomous repair remains gated. See the
+[hybrid visual evidence results](docs/phase6g4-hybrid-visual-evidence.md).
