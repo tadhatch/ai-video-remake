@@ -37,6 +37,19 @@ class ComfyVideo(ComfyClient):
                                                for key in ('queue_running', 'queue_pending')):
             raise ValueError('ComfyUI queue is active or ambiguous')
 
+    def prompt_active(self, prompt_id):
+        queue = self._json('GET', 'queue')
+        if not isinstance(queue, dict):
+            raise ValueError('ComfyUI queue state is ambiguous')
+        entries = []
+        for key in ('queue_running', 'queue_pending'):
+            items = queue.get(key)
+            if not isinstance(items, list) or any(not isinstance(item, list) or len(item) < 2
+                                                  or not isinstance(item[1], str) for item in items):
+                raise ValueError('ComfyUI queue state is ambiguous')
+            entries.extend(item[1] for item in items)
+        return prompt_id in entries
+
     def terminal_failure(self, prompt_id):
         """Require live, prompt-correlated evidence and a strictly idle queue."""
         self.require_idle()

@@ -174,3 +174,271 @@ def test_configuration_drift_blocks_execution(execution, tmp_path):
     with pytest.raises(ValueError, match='profile has changed'):
         Execution(e.path, config).advance()
     assert not list((e.root / 'backend').glob('*.json'))
+
+
+# Import-time capture lets the live harness forbid non-mocked HTTP even though
+# the shared fixture replaces Client.send for simulator tests.
+_HTTP_SEND = httpx.Client.send
+
+
+@pytest.fixture
+def live_execution(execution, tmp_path, monkeypatch):
+    from io import BytesIO
+    import time
+    import uuid
+
+    from PIL import Image
+    from app import native_video
+    from app.comfy_video import ComfyVideo
+    from app.long_video_live import LiveExecution
+
+    class Harness:
+        fault = None
+        posts = 0
+        cancelled = 0
+        telemetry_samples = 0
+        jobs = {}
+
+        def telemetry(self, url):
+            self.telemetry_samples += 1
+            if self.fault == 'preflight':
+                raise ValueError('Mock telemetry unavailable')
+            epoch = time.time()
+            gib = 2**30
+            return {'epoch': epoch, 'gpu_used_bytes': gib, 'gpu_total_bytes': gib * 8,
+                    'gpu_utilization_percent': 30, 'temperature_c': 83 if self.fault == 'thermal' and self.posts else 55,
+                    'allocated_bytes': 0, 'reserved_bytes': 0, 'peak_allocated_bytes': 0,
+                    'peak_reserved_bytes': 0, 'container_memory_bytes': gib, 'container_limit_bytes': gib * 32,
+                    'wsl_available_bytes': gib * 16, 'wsl_swap_bytes': 0, 'disk_free_bytes': gib * 50,
+                    'host': {'epoch': epoch, 'available_bytes': gib * 24,
+                             'pagefile_used_bytes': 0, 'disk_free_bytes': gib * 50}}
+
+        def handle(self, request):
+            path = request.url.path
+            if path == '/queue':
+                running = [[0, prompt] for prompt, data in self.jobs.items() if data['running']]
+                return httpx.Response(200, json={'queue_running': running, 'queue_pending': []})
+            if path == '/system_stats':
+                return httpx.Response(200, json={'devices': [{'type': 'cuda'}]})
+            if path == '/upload/image':
+                return httpx.Response(200, json={'name': 'mock.png'})
+            if path == '/prompt':
+                self.posts += 1
+                graph = json.loads(request.content)['prompt']
+                prompt = str(uuid.uuid4())
+                self.jobs[prompt] = {'condition': graph['condition']['inputs'], 'fault': self.fault,
+                                     'running': self.fault == 'thermal'}
+                if self.fault == 'ambiguous':
+                    raise httpx.ReadError('Mock disconnect after prompt acceptance')
+                return httpx.Response(200, json={'prompt_id': prompt})
+            if path == '/interrupt':
+                self.cancelled += 1
+                prompt = json.loads(request.content)['prompt_id']
+                self.jobs[prompt].update(fault='failed', running=False)
+                return httpx.Response(200, json={})
+            if path.startswith('/history/'):
+                prompt = path.rsplit('/', 1)[-1]
+                job = self.jobs[prompt]
+                if job['fault'] == 'missing' or job['running']:
+                    return httpx.Response(200, json={})
+                condition = job['condition']
+                size = [condition['width'], condition['height']]
+                count = condition['length'] - int(job['fault'] == 'count')
+                indices = list(range(count))
+                if job['fault'] == 'order':
+                    indices[:2] = reversed(indices[:2])
+                failed = job['fault'] == 'failed'
+                return httpx.Response(200, json={prompt: {
+                    'status': {'status_str': 'error' if failed else 'success', 'completed': not failed,
+                               'messages': [['execution_start', {'timestamp': 1000, 'prompt_id': prompt}],
+                                            ['execution_interrupted' if failed else 'execution_success',
+                                             {'timestamp': 1300, 'prompt_id': prompt}]]},
+                    'outputs': {'save': {'images': [
+                        {'type': 'output', 'filename': f'wan_{index + 1:05d}_.png',
+                         'subfolder': f'{size[0]}x{size[1]}-{list(self.jobs).index(prompt)}-{job["fault"]}'}
+                        for index in indices]}}}})
+            if path == '/view':
+                resolution, ordinal, fault = request.url.params['subfolder'].split('-')
+                if fault == 'corrupt':
+                    return httpx.Response(200, content=b'mock corrupt')
+                output = BytesIO()
+                Image.new('RGB', tuple(map(int, resolution.split('x'))), (66 + 40 * int(ordinal), 13, 240)).save(
+                    output, format='PNG')
+                return httpx.Response(200, content=output.getvalue())
+            raise AssertionError(f'Unexpected mock HTTP path {path}')
+
+    harness = Harness()
+
+    def dispatch(client, *args, **kwargs):
+        assert isinstance(client._transport, httpx.MockTransport), 'Live network is forbidden in this test'
+        return _HTTP_SEND(client, *args, **kwargs)
+
+    class MockComfy(ComfyVideo):
+        def __init__(self, url):
+            super().__init__(url, transport=httpx.MockTransport(harness.handle))
+
+        def validate(self, workflow):
+            return {'mock_schema_validation': True}
+
+    monkeypatch.setattr(httpx.Client, 'send', dispatch)
+    monkeypatch.setattr(native_video, 'ComfyVideo', MockComfy)
+    monkeypatch.setattr(native_video, 'collect', harness.telemetry)
+    monkeypatch.setattr(native_video, 'observe', lambda *a, **kw: None)
+    components = native_video.components
+    monkeypatch.setattr(native_video, 'components', lambda config, models=None: components(config))
+    monkeypatch.setenv('COMFY_URL', 'http://127.0.0.1:18188')
+
+    def make(**kwargs):
+        original = execution(**kwargs)
+        return LiveExecution(original.path, models=tmp_path), harness
+
+    return make
+
+
+def test_live_transport_two_overlaps_padding_and_final_assembly(live_execution):
+    e, harness = live_execution()
+    original = e.path.read_bytes()
+    e.initialize()
+    with pytest.raises(ValueError, match='approve-live'):
+        e.advance('w000001')
+    with pytest.raises(ValueError, match='no completed'):
+        e.advance('w000002', approve_live=True)
+    assert harness.posts == 0
+    a = e.advance('w000001', approve_live=True)[0]
+    assert a['status'] == 'completed', a
+    b = e.advance('w000002', approve_live=True)[0]
+    assert b['status'] == 'completed', b
+    assert b['validation']['padding_excluded'] == 3
+    assert harness.posts == 2
+    choices = e.candidates()
+    assert choices['w000001']['6']['sha256'] != choices['w000002']['6']['sha256']
+    assert e.final_frames()[6]['native_job'] in (a['native_job'], b['native_job'])
+    assert len(e.final_frames()) == 11
+    publication = e.publish_selection()
+    assert publication == e.publish_selection()
+    assert json.loads(Path(publication['path']).read_text())['frames'][6]['native_prompt_id']
+    assert e.assemble()['verification']['lossless_frames_verified'] == 11
+    assert e.advance(resume=True, approve_live=True) == []
+    e.assemble(preview=True)
+    report = execution_report(e).read_text()
+    assert 'Temporal residuals' in report and '<video controls' in report
+    assert e.path.read_bytes() == original
+
+
+@pytest.mark.parametrize('fault,status', [('preflight', 'blocked'), ('failed', 'failed'),
+                         ('thermal', 'failed'), ('ambiguous', 'uncertain'), ('count', 'corrupt'),
+                         ('order', 'corrupt'), ('corrupt', 'corrupt')])
+def test_live_transport_failure_and_retry(live_execution, fault, status):
+    e, harness = live_execution()
+    e.initialize()
+    harness.fault = fault
+    first = e.advance('w000001', approve_live=True)[0]
+    assert first['status'] == status, first
+    assert harness.posts == (0 if fault == 'preflight' else 1)
+    if fault == 'thermal':
+        assert harness.cancelled == 1
+    if status in ('blocked', 'failed'):
+        harness.fault = None
+        second = e.advance('w000001', retry=True, approve_live=True)[0]
+        assert second['status'] == 'completed', second
+        assert second['attempt_id'] != first['attempt_id']
+        assert second['prompt_id'] != first['prompt_id']
+    else:
+        with pytest.raises(ValueError):
+            e.advance('w000001', retry=True, approve_live=True)
+        assert harness.posts == 1
+
+
+def test_live_ack_and_missing_history_recovery(live_execution, monkeypatch):
+    from app import native_video
+
+    e, harness = live_execution()
+    e.initialize()
+    watch = native_video.watch
+
+    def stop(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(native_video, 'watch', stop)
+    with pytest.raises(KeyboardInterrupt):
+        e.advance('w000001', approve_live=True)
+    assert harness.posts == 1
+    prompt, = harness.jobs
+    harness.jobs[prompt]['fault'] = 'missing'
+    assert e.advance(resume=True, approve_live=True)[0]['status'] == 'uncertain'
+    harness.jobs[prompt]['fault'] = None
+    monkeypatch.setattr(native_video, 'watch', watch)
+    result = e.advance(resume=True, approve_live=True)[0]
+    assert result['status'] == 'completed', result
+    assert result['prompt_id'] == prompt
+    assert harness.posts == 1
+    assert e.advance(resume=True, approve_live=True) == []
+
+
+@pytest.mark.parametrize('boundary,expected,posts', [
+    ('before-native', 'blocked', 0), ('native-created', 'blocked', 0),
+    ('intent', 'uncertain', 0), ('after-generation', 'completed', 1),
+    ('after-validation', 'completed', 1),
+])
+def test_live_interruption_boundaries(live_execution, monkeypatch, boundary, expected, posts):
+    from app import native_video
+    from app.comfy_video import ComfyVideo
+
+    e, harness = live_execution()
+    e.initialize()
+
+    def stop(*a, **kw):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        if boundary == 'before-native':
+            patch.setattr(e, 'prepare_carrier', stop)
+        elif boundary == 'native-created':
+            patch.setattr(native_video.native_restore, 'prepare', stop)
+        elif boundary == 'intent':
+            patch.setattr(ComfyVideo, 'submit', stop)
+        elif boundary == 'after-generation':
+            patch.setattr(ComfyVideo, 'download', stop)
+        else:
+            patch.setattr(e, 'import_native', stop)
+        with pytest.raises(KeyboardInterrupt):
+            e.advance('w000001', approve_live=True)
+    assert harness.posts == posts
+    result = e.advance(resume=True, approve_live=True)[0]
+    assert result['status'] == expected, result
+    assert harness.posts == posts
+    if expected == 'uncertain':
+        with pytest.raises(ValueError, match='unresolved'):
+            e.advance('w000001', retry=True, approve_live=True)
+
+
+def test_live_clean_window_and_native_output_tampering(live_execution):
+    e, harness = live_execution(options=('--cut', '3', '--cut', '4'))
+    e.initialize()
+    assert e.advance('w000002', approve_live=True)[0]['status'] == 'skipped'
+    assert harness.posts == 0
+    completed = e.advance('w000001', approve_live=True)[0]
+    assert completed['status'] == 'completed'
+    (Path(completed['native_job']) / 'generated/001.png').write_bytes(b'corrupt')
+    with pytest.raises(ValueError, match='Native source-resolution output hash'):
+        e.advance('w000003', approve_live=True)
+    assert harness.posts == 1
+
+
+def test_live_staged_mismatch_blocks_before_submit(live_execution, monkeypatch):
+    from app import native_video
+
+    e, harness = live_execution()
+    e.initialize()
+    prepare = native_video.native_restore.prepare
+
+    def mismatch(job, *args, **kwargs):
+        result = prepare(job, *args, **kwargs)
+        (job / 'conditioning-masks/000.png').write_bytes(b'corrupt')
+        return result
+
+    monkeypatch.setattr(native_video.native_restore, 'prepare', mismatch)
+    status = e.advance('w000001', approve_live=True)[0]
+    assert status['status'] == 'blocked'
+    assert 'differ from the reviewed' in status['error']
+    assert harness.posts == 0

@@ -341,6 +341,15 @@ def run(args, config, project, endpoint, device='mps'):
         spec['reference_image'] = reference
     if cuda:
         spec['cuda_telemetry'] = cuda
+    window_contract = getattr(args, 'long_window_contract', None)
+    if window_contract is not None:
+        if not cuda or not masked or planning:
+            raise ValueError('Long-video transport requires CUDA and authoritative masks')
+        spec['long_window'] = window_contract
+        if (metadata['sha256'] != window_contract['carrier_sha256']
+                or [item['sha256'] for _, item in masks] != window_contract['mask_sha256']
+                or (reference or {}).get('processed_sha256') != window_contract.get('reference_sha256')):
+            raise ValueError('Native carrier or masks differ from the approved long-video staging contract')
     if receipt.exists():
         state = json.loads(receipt.read_text())
         if state['spec'] != spec:
@@ -412,7 +421,9 @@ def run(args, config, project, endpoint, device='mps'):
         raise ValueError('Reference workflow changed since submission')
     with ComfyVideo(endpoint) as client:
         if not recovering:
-            if not client.idle():
+            if window_contract is not None:
+                client.require_idle()
+            elif not client.idle():
                 raise ValueError('Backend queue is already occupied')
             stats = client.runtime()
             if not any(x.get('type') == device for x in stats['devices']):
@@ -421,8 +432,14 @@ def run(args, config, project, endpoint, device='mps'):
             prepared = job/'source'
             reference_upload = client.upload(reference_stage) if reference else None
             if masks is not None:
+                stage_started = time.monotonic()
                 write(job/'geometry.json', geometry)
                 native_restore.prepare(job, source, stream, mapping, masks, dimensions, geometry)
+                if window_contract is not None:
+                    expected = window_contract['staged_hashes']
+                    if staged_hashes(job) != expected:
+                        raise ValueError('Native prepared inputs differ from the reviewed long-video inputs')
+                    state['native_input_staging_seconds'] = time.monotonic() - stage_started
                 prepared = job/'model-source'
                 paths = sorted(prepared.glob('*.png'))
                 conditioning = [client.upload(path) for path in sorted((job/'conditioning-masks').glob('*.png'))]
@@ -458,12 +475,21 @@ def run(args, config, project, endpoint, device='mps'):
             failed_prompt = getattr(args, 'retry_failed_prompt_id', None)
             if failed_prompt:
                 client.terminal_failure(failed_prompt)
-            if getattr(args, 'retry_blocked_attempt', False):
+            if window_contract is not None or getattr(args, 'retry_blocked_attempt', False):
                 client.require_idle()
                 samples.append(cuda_preflight(cuda, first))
+            if window_contract is not None:
+                write(samples_path, {'thresholds': cuda['limits'], 'samples': samples})
+                publish_summary(samples_path)
             submit_once(client, workflow, state, persist, observer, previous_prompt_ids)
         try:
             history = client.completed(state['prompt_id']) if recovering else None
+            if history is None and recovering and window_contract is not None:
+                if not client.prompt_active(state['prompt_id']):
+                    # Close the queue/history race before declaring the prompt unresolved.
+                    history = client.completed(state['prompt_id'])
+                    if history is None:
+                        raise TimeoutError('Known native prompt has no history or active queue entry')
             if history is None:
                 history = watch(client, state['prompt_id'], args.timeout, args.backend_pid, job, samples or [first], cuda)
         except BackendExecutionError as error:
@@ -491,11 +517,13 @@ def run(args, config, project, endpoint, device='mps'):
                                  if (job/'observer-error.txt').exists()
                                  else 'no usable prompt-correlated WebSocket events'})
         try:
+            validation_started = time.monotonic()
             if masks is not None and state['staged_frame_hashes'] != staged_hashes(job):
                 raise ValueError('Staged restoration inputs changed')
             images = client.outputs(history, args.length)
-            if reference:
+            if reference or window_contract is not None:
                 verify_reference_outputs(images)
+            if reference:
                 if (digest(reference_path) != reference['original_sha256']
                         or digest(reference_stage) != reference['processed_sha256']):
                     raise ValueError('Original or staged reference changed')
@@ -534,6 +562,8 @@ def run(args, config, project, endpoint, device='mps'):
                 state['status'] = 'completed'
             if reference:
                 state['outputs']['reference.png'] = reference['processed_sha256']
+            if window_contract is not None:
+                state['native_output_validation_and_publication_seconds'] = time.monotonic() - validation_started
         except (httpx.HTTPError, subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
             state.update(status='corrupt', error=str(error))
             raise

@@ -1047,4 +1047,12 @@ need live validation on Rasputin.
 The [multi-window simulation runbook](docs/phase7b1-multi-window-execution.md)
 covers independent window receipts, failure and recovery, overlap candidate
 inspection, verified assembly, and the Rasputin preflight for Phase 7B.2.
-The simulation CLI has no live backend transport.
+Simulation remains the default CLI mode.
+
+## Phase 7B.2 native multi-window transport
+
+The [Rasputin acceptance runbook](docs/phase7b2-live-transport.md) prepares a
+matched 58-frame sailboat clip, approves each 33-frame CUDA window
+separately, and verifies both overlap candidates before deterministic
+assembly. Mac transport tests use mocked ComfyUI responses. Live acceptance
+requires separate approval.

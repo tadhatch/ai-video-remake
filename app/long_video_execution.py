@@ -110,12 +110,15 @@ class SimulatedBackend:
 
 
 class Execution:
+    mode = 'simulation'
+    assembly_prefix = '7b1'
+
     def __init__(self, path, config=None):
         self.path = Path(path).absolute()
         self.stored = read_plan(self.path)
         self.plan = self.stored['plan']
         self.plan_hash = self.stored['plan_hash']
-        self.root = self.path.parent / 'simulation'
+        self.root = self.path.parent / self.mode
         self.video = self.path.parent.parent.parent
         self.config = config
         self.windows = {window['id']: window for window in self.plan['windows']}
@@ -141,7 +144,7 @@ class Execution:
         if path.is_file():
             value = read(path)
             if (value.get('schema') == 1 and value.get('plan_hash') == self.plan_hash
-                    and value.get('mode') == 'simulation'):
+                    and value.get('mode') == self.mode):
                 self.check_references(value.get('references', {}))
                 return value
         raise ValueError('Initialize this plan with init --approve before execution')
@@ -164,7 +167,7 @@ class Execution:
             approval = self.root / 'approval.json'
             if not approval.exists():
                 (self.root / 'backend').mkdir(exist_ok=True)
-                native_video.write(approval, {'schema': 1, 'plan_hash': self.plan_hash, 'mode': 'simulation',
+                native_video.write(approval, {'schema': 1, 'plan_hash': self.plan_hash, 'mode': self.mode,
                                               'references': references})
             saved = self.approval()
             if saved.get('references', {}) != references:
@@ -207,7 +210,7 @@ class Execution:
             history = [state for _, state in self.attempts(wid)]
             result[wid] = {'status': history[-1]['status'] if history else window['initial_state'],
                            'attempts': history}
-        return {'mode': 'simulation', 'plan_hash': self.plan_hash, 'windows': result}
+        return {'mode': self.mode, 'plan_hash': self.plan_hash, 'windows': result}
 
     def stage(self, folder, window):
         dimensions = self.plan['configuration']['dimensions']
@@ -338,6 +341,7 @@ class Execution:
                                'decoded_hashes': decoded_hashes, 'outputs': outputs}
                     native_video.write(publish / 'validation.json', receipt)
                     publish.rename(folder / 'outputs')
+                self.verify_outputs(folder, {**state, 'validation': receipt})
                 state['validation'] = receipt
                 end_attempt(state, 'completed')
             except (OSError, ValueError, RuntimeError) as error:
@@ -391,20 +395,8 @@ class Execution:
             raise ValueError('No previous attempt to retry')
         else:
             evidence = None
-        attempt_id = uuid.uuid4().hex
-        number = len(attempts) + 1
-        folder = self.root / window_id / f'{number:06d}-{attempt_id}'
-        folder.parent.mkdir(exist_ok=True)
-        with TemporaryDirectory(dir=folder.parent, prefix='.attempt-') as temporary:
-            ready = Path(temporary) / 'receipt'
-            ready.mkdir()
-            state = {'schema': 1, 'mode': 'simulation', 'plan_hash': self.plan_hash, 'window': window_id,
-                     'attempt_id': attempt_id, 'attempt_number': number, 'status': 'preparing', 'prompt_id': None,
-                     'submission_attempted': False, 'configuration': self.plan['configuration'],
-                     'source_sha256': self.plan['source']['sha256'], 'created_at': now(), 'retry_evidence': evidence,
-                     'reference_source_index': self.approval().get('references', {}).get(window_id)}
-            native_video.write(ready / 'job.json', state)
-            ready.rename(folder)
+        folder, state = self.allocate(window_id, attempts, evidence)
+        attempt_id = state['attempt_id']
         backend = SimulatedBackend(self.root / 'backend', folder, window, fault)
         persist = lambda: native_video.write(folder / 'job.json', state)
         try:
@@ -426,6 +418,25 @@ class Execution:
         if fault == 'interrupt':
             return state
         return self.finish(folder, state, backend)
+
+    def allocate(self, window_id, attempts, evidence):
+        attempt_id = uuid.uuid4().hex
+        number = len(attempts) + 1
+        folder = self.root / window_id / f'{number:06d}-{attempt_id}'
+        folder.parent.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=folder.parent, prefix='.attempt-') as temporary:
+            ready = Path(temporary) / 'receipt'
+            ready.mkdir()
+            state = {'schema': 1, 'mode': self.mode, 'plan_hash': self.plan_hash, 'window': window_id,
+                     'attempt_id': attempt_id, 'attempt_number': number, 'status': 'preparing', 'prompt_id': None,
+                     'configuration': self.plan['configuration'],
+                     'source_sha256': self.plan['source']['sha256'], 'created_at': now(), 'retry_evidence': evidence,
+                     'reference_source_index': self.approval().get('references', {}).get(window_id)}
+            if self.mode == 'simulation':
+                state['submission_attempted'] = False
+            native_video.write(ready / 'job.json', state)
+            ready.rename(folder)
+        return folder, state
 
     def advance(self, window=None, *, limit=1, fault=None, retry=False, resume=False):
         self.approval()
@@ -537,6 +548,21 @@ class Execution:
             entries.append({**entry, **candidate})
         return entries
 
+    def publish_selection(self):
+        self.approval()
+        with self.lock():
+            path = self.root / 'selected-frames.json'
+            ledger = {'schema': 1, 'mode': self.mode, 'plan_hash': self.plan_hash,
+                      'frames': self.final_frames()}
+            if path.is_symlink():
+                raise ValueError('Selected frame inventory must be local')
+            if path.exists():
+                if read(path) != ledger:
+                    raise ValueError('Existing selected frame inventory differs from verified ownership')
+            else:
+                native_video.write(path, ledger)
+            return {'path': str(path), 'frame_count': len(ledger['frames']), 'sha256': digest(path)}
+
     def assemble(self, preview=False):
         self.approval()
         with self.lock(), Manifest.open(self.video, readonly=True) as manifest, manifest.writer():
@@ -554,6 +580,7 @@ class Execution:
                                       state='skipped' if clean else 'repaired', substitution=None,
                                       mask=self.video / approved['mask_path'], mask_sha256=approved['mask_sha256']))
             plan = replace(baseline, frames=frames, settings={**baseline.settings, 'partial': False,
-                                                              'long_video_simulation': self.plan_hash})
-            name = f'7b1-{self.plan_hash[:24]}-{profile}'
+                                                              ('long_video_simulation' if self.mode == 'simulation' else
+                                                               'long_video_live'): self.plan_hash})
+            name = f'{self.assembly_prefix}-{self.plan_hash[:24]}-{profile}'
             return video_assembly.assemble(manifest, plan, name)

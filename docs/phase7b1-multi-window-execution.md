@@ -7,7 +7,7 @@ remain open on Rasputin.
 
 ## Run the simulation on the Mac
 
-The CLI only operates a local simulated backend. Its RGB repair candidates
+The commands in this section use only the local simulated backend. Its RGB repair candidates
 are authored deterministically by window and slot. They test ownership and
 verification and provide no evidence about Wan reconstruction quality.
 
@@ -94,8 +94,9 @@ an exact CFR cadence match with a known final hold.
 
 ## Phase 7B.2 Rasputin preparation
 
-**The live adapter and live execution commands are gated on separate
-Phase 7B.2 approval and implementation.** The following commands prepare
+**The simulator cannot authorize live execution.** See the
+[Phase 7B.2 transport runbook](phase7b2-live-transport.md) for the live
+approval gates. The following commands prepare
 and check the exact acceptance input in Ubuntu WSL2. Run them only after
 Phase 7B.1 is reviewed and available in the local checkout. Use the existing
 Wan container and Windows telemetry helper from the
