@@ -137,7 +137,7 @@ def terminate(process):
             process.wait()
 
 
-def supervise(directory, request, baseline):
+def supervise(directory, request, baseline, worker_script=Path(__file__).resolve()):
     start = time.monotonic()
     (directory/'request.json').write_text(json.dumps(request, indent=2))
     env = {**os.environ, 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
@@ -149,7 +149,7 @@ def supervise(directory, request, baseline):
                 directory/'resources.jsonl').open('x') as samples:
             process = subprocess.Popen(
                 ['/usr/bin/sandbox-exec', '-p', '(version 1) (allow default) (deny network*)',
-                 str(ENV/'bin/python'), str(Path(__file__).resolve()), 'worker', str(directory)],
+                 str(ENV/'bin/python'), str(worker_script), 'worker', str(directory)],
                 stdout=events, stderr=errors, env=env, start_new_session=True)
             pressure_count = 0
             try:

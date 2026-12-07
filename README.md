@@ -1013,3 +1013,8 @@ require separate approval. See the [model comparison, Mac preflight and benchmar
 Phase 6G.2 acquired and verified the approved 4B checkpoint in an isolated
 MLX environment. A guarded, network-denied smoke test completed on the M1 Pro
 after a clean resource preflight. See the [local trial results and review commands](docs/phase6g2-local-vision-results.md).
+
+Phase 6G.3 evaluates application-owned evidence IDs, separate observation
+and reasoning passes, and reviewer-gated prompt wording. The synthetic
+benchmark stays local, with production generation still independent.
+See the [evidence-grounding results](docs/phase6g3-evidence-grounding.md).
