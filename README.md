@@ -1009,3 +1009,7 @@ and a process exit before any later pixel generation. The offline fixtures
 cover scene understanding, damage, visual references, motion, uncertainty,
 foreground boundaries and scene cuts. Model acquisition and live trials
 require separate approval. See the [model comparison, Mac preflight and benchmark proposal](docs/phase6g1-local-vision.md).
+
+Phase 6G.2 acquired and verified the approved 4B checkpoint in an isolated
+MLX environment. A guarded, network-denied smoke test completed on the M1 Pro
+after a clean resource preflight. See the [local trial results and review commands](docs/phase6g2-local-vision-results.md).
