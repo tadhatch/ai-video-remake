@@ -1024,3 +1024,9 @@ scene-cut and correspondence measurements for supervised review. The
 synthetic benchmark supports optional scene description and prompt
 assistance. Autonomous repair remains gated. See the
 [hybrid visual evidence results](docs/phase6g4-hybrid-visual-evidence.md).
+
+Phase 6G is closed with supervised semantic assistance retained and
+autonomous repair planning gated. Phase 6H.1 benchmarks spatial and
+temporal corrections over saved Mac repairs and authored controls.
+See the [adaptive compositing results](docs/phase6h1-adaptive-compositing.md)
+for the relative-band candidate and the remaining native comparison.
