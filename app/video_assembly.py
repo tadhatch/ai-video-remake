@@ -433,7 +433,13 @@ def verify_output(plan, output, workspace):
     if max(errors) > tolerance:
         raise ValueError('Output frame timestamps differ from the manifest')
     final = packet_duration(items[-1], base)
-    if final is None or abs(final - plan.frames[-1].duration) > tolerance:
+    # FFprobe 6.1 may omit the last MP4 packet's duration with an edit list.
+    # Use the exact video-track endpoint, without changing the tolerance.
+    if final is None and plan.settings['profile'] != 'master':
+        start, duration = stream.get('start_pts'), stream.get('duration_ts')
+        if type(start) is int and type(duration) is int and start * base == actual[0]:
+            final = (start + duration) * base - actual[-1]
+    if final is None or final <= 0 or abs(final - plan.frames[-1].duration) > tolerance:
         raise ValueError('Output final frame duration differs from the manifest')
     effective = [b-a for a, b in zip(actual, actual[1:])] + [final]
     target = [b-a for a, b in zip(expected, expected[1:])] + [plan.frames[-1].duration]
@@ -580,6 +586,7 @@ def assemble(manifest, plan, name, *, replace=False):
                   'elapsed_seconds': round(monotonic() - started, 3), 'verification': measured,
                   'summary': summary(plan), 'plan': plan.receipt()}
         atomic_bytes(stage / 'assembly.json', json.dumps(record, indent=2).encode())
+        (workspace / 'duration.bsf').rename(stage / 'duration.bsf')
         stage.rename(directory / generation)
         atomic_bytes(directory / 'current.json', json.dumps({'generation': generation}).encode())
     return {**read_receipt(manifest, name), 'reused': False}

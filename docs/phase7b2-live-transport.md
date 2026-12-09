@@ -241,3 +241,92 @@ rounding against the exact source timeline. No resampling or automatic
 cross-window blending is performed. VFR or model-cadence mismatch remains
 ineligible. Phase 6F live reference and Phase 6I combined Wan quality
 acceptance remain outstanding.
+
+## Ubuntu FFmpeg 6.1 assembly compatibility
+
+For ordinary assemblies, the same escaped `setts` expression is passed
+directly with `-bsf:v`. This supports the Ubuntu 24.04 stock FFmpeg 6.1.1
+CLI. The regression suite also exercises the newer CLI. Newly published
+assemblies retain `duration.bsf` beside the video and assembly receipt.
+
+Long VFR masters can produce an expression too large for a process
+argument. Assembly uses a conservative 64 KiB per-expression ceiling
+and checks the remaining argument and environment budget. When the
+expression exceeds either limit, it retains the file-backed transport on
+FFmpeg builds that recognize `-/bsf:v`. FFmpeg 6.1 builds without that
+option stop with an explicit error for those oversized expressions.
+Comparison and preview use a constant final-hold expression. On older
+FFprobe builds that omit the final MP4 packet duration, verification
+checks the exact video-track endpoint from its integer start and
+duration ticks. The existing timestamp tolerances still apply.
+
+### Resume assembly after both live windows have completed
+
+Run this block in Ubuntu WSL2. It updates the clean checkout and uses the
+existing Phase 7B.2 fixture and plan directory. It locates the
+one selection receipt whose hash matches the accepted Rasputin run.
+This block reads the already completed candidates, publishes assembly
+artifacts, and generates the quality report. It requires FFmpeg and
+FFprobe on the local WSL path.
+
+```bash
+(
+set -euo pipefail
+cd ~/ai-video-remake
+if [ -n "$(git status --porcelain)" ]; then
+  printf '%s\n' 'Working tree is dirty. Stop and review local changes.' >&2
+  exit 1
+fi
+git switch main
+git pull --ff-only origin main
+test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+py=.venv/bin/python
+export COMFY_URL=http://127.0.0.1:18188
+fixture=projects/pvrs/fixtures/phase7b2-sailboat
+expected=ce8bfa0223fc07f6e7bf1f6873558358b10757c90f9a86ad6ac02099cd66727f
+plan=$("$py" - "$expected" <<'PY'
+from pathlib import Path
+import hashlib
+import sys
+
+root = Path('projects/pvrs/videos/phase7b2-sailboat/long-video-plans')
+matches = [selection.parent.parent / 'plan.json'
+           for selection in root.glob('*/live-cuda/selected-frames.json')
+           if hashlib.sha256(selection.read_bytes()).hexdigest() == sys.argv[1]]
+if len(matches) != 1 or not matches[0].is_file():
+    raise SystemExit('Expected exactly one existing plan with the accepted selection hash')
+print(matches[0].resolve())
+PY
+)
+selection="${plan%/*}/live-cuda/selected-frames.json"
+printf '%s  %s\n' "$expected" "$selection" | sha256sum --check --strict
+run7b() { "$py" -m app.long_video_run --live "$plan" "$@"; }
+run7b validate | "$py" -c 'import json,sys; windows=json.load(sys.stdin); assert set(windows)=={"w000001","w000002"} and all(len(frames)==33 for frames in windows.values()); print("Both 33-frame windows verified")'
+run7b assemble
+run7b assemble --comparison
+"$py" - "$plan" <<'PY'
+from pathlib import Path
+import sys
+from app.long_video_live import LiveExecution
+from app.video_assembly import verify_published
+from app.video_manifest import Manifest
+
+execution = LiveExecution(Path(sys.argv[1]))
+with Manifest.open(execution.video, readonly=True) as manifest:
+    for profile in ('master', 'comparison'):
+        result = verify_published(manifest, f'7b2-{execution.plan_hash[:24]}-{profile}')
+        assert result['frame_count'] == result['decoded_frames_verified'] == 58
+        assert result['max_timestamp_error_seconds'] <= result['timestamp_tolerance_seconds']
+        if profile == 'master':
+            assert result['lossless_frames_verified'] == 58
+        print(profile, result['output'], result['max_timestamp_error_seconds'])
+PY
+printf '%s  %s\n' "$expected" "$selection" | sha256sum --check --strict
+run7b report --truth "$fixture/truth"
+report="${plan%/*}/live-cuda/review.html"
+test -f "$report"
+export PHASE7B_REVIEW="$(wslpath -w "$report")"
+export WSLENV="${WSLENV:+$WSLENV:}PHASE7B_REVIEW"
+powershell.exe -NoProfile -Command 'Start-Process -FilePath $env:PHASE7B_REVIEW -ErrorAction Stop'
+)
+```

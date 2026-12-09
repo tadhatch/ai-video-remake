@@ -1,6 +1,7 @@
 """FFmpeg input lists, muxing, and independent timing and pixel verification."""
 import hashlib
 import json
+import os
 import subprocess
 from fractions import Fraction
 from pathlib import Path
@@ -73,6 +74,26 @@ def duration_expression(durations):
         return f'if(lt(N\\,{runs[middle][0]})\\,{build(start,middle)}\\,{build(middle,end)})'
 
     return build(0, len(runs))
+
+
+def duration_filter_args(command, diagnostic, expression):
+    value = f'setts=duration={expression}'
+    diagnostic.write_text(value, encoding='utf-8')
+    size = len(value.encode('utf-8')) + 1
+    # Leave room under Linux's per-argument limit (128 KiB with 4 KiB pages)
+    # and account for the shared argv/environment budget on Linux and macOS.
+    argument_bytes = sum(len(os.fsencode(arg)) + 17 for arg in command)
+    environment_bytes = sum(len(key) + len(item) + 18 for key, item in os.environb.items())
+    if size <= 64 * 1024 and size + argument_bytes + environment_bytes + 16384 <= os.sysconf('SC_ARG_MAX'):
+        return ['-bsf:v', value]
+    # Probe only for oversized expressions. Some builds backport CLI options,
+    # so test option recognition rather than guessing from the version string.
+    result = subprocess.run([command[0], '-/bsf:v', str(diagnostic), '-version'],
+                            capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise ValueError('Exact video durations exceed the safe FFmpeg command-line budget. '
+                         'This FFmpeg build requires file-backed -/bsf:v support for this assembly.')
+    return ['-/bsf:v', str(diagnostic)]
 
 
 def rotation(stream):
@@ -178,9 +199,6 @@ def encoder_command(plan, workspace, output):
     master = settings['profile'] == 'master'
     durations = [max(1, ticks(frame.duration)) for frame in plan.frames]
     expression = duration_expression(durations) if master else str(durations[-1])
-    bitstream = workspace / 'duration.bsf'
-    bitstream.write_text(f'setts=duration={expression}', encoding='utf-8')
-    ffmpeg += ['-/bsf:v', str(bitstream)]
     if master:
         ffmpeg += ['-c:v', 'ffv1', '-level:v', '3', '-pix_fmt', MASTER_FORMATS[plan.pixel_format],
                    '-colorspace', 'rgb', '-color_range', 'pc']
@@ -202,7 +220,8 @@ def encoder_command(plan, workspace, output):
         if track['language']:
             ffmpeg += [f'-metadata:s:{spec}', f"language={track['language']}"]
         ffmpeg += [f'-disposition:{spec}', '+'.join(track['dispositions']) or '0']
-    return ffmpeg + [str(output)]
+    command = ffmpeg + [str(output)]
+    return ffmpeg + duration_filter_args(command, workspace / 'duration.bsf', expression) + [str(output)]
 
 
 def exact_pixels(plan, output, workspace):

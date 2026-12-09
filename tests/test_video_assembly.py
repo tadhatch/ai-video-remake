@@ -66,7 +66,17 @@ def scene(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize('vfr', [False, True])
-def test_preview_master_comparison_preserve_exact_timeline_and_streams(scene, vfr):
+def test_preview_master_comparison_preserve_exact_timeline_and_streams(scene, vfr, monkeypatch):
+    run = assembly_media.run
+
+    def require_inline_filter(command):
+        if command[0] == 'ffmpeg':
+            assert '-/bsf:v' not in command
+            diagnostic = Path(command[-1]).parent.parent / 'duration.bsf'
+            assert command[command.index('-bsf:v') + 1] == diagnostic.read_text()
+        return run(command)
+
+    monkeypatch.setattr(assembly_media, 'run', require_inline_filter)
     cli, prepare, _ = scene
     source, directory = prepare(vfr=vfr, audio=vfr)
     before = digest(source)
@@ -85,6 +95,7 @@ def test_preview_master_comparison_preserve_exact_timeline_and_streams(scene, vf
         assert Fraction(measurements['video_duration_seconds']) == Fraction(expected[-1]+40, 1000)
         assert measurements['lossless_frames_verified'] == (6 if profile == 'master' else None)
         assert receipt['output_bytes'] > 1
+        assert Path(receipt['output']).with_name('duration.bsf').read_text() == 'setts=duration=40000'
         if profile == 'master' and vfr:
             assert measurements['packet_duration_ticks'] == [40] * 6
             assert [item['action'] for item in measurements['tracks']] == ['copied', 'copied']
@@ -108,15 +119,17 @@ def test_nonzero_start_audio_origin_and_final_duration(scene):
     planned = cli('video-assembly-plan', 'pvrs', 'test', '--output-profile', 'master')
     assert Fraction(planned['timeline_origin_seconds']) == Fraction(1, 10)
     assert Fraction(planned['first_video_pts_seconds']) == Fraction(17, 100)
-    for profile, scale in [('master', 1), ('preview', 1000)]:
+    for profile, scale in [('master', 1), ('preview', 1000), ('comparison', 1000)]:
         result = cli('video-assemble', 'pvrs', 'test', '--output-profile', profile)
         data = result['verification']
         assert data['pts_ticks'] == [(170 + time) * scale for time in FIXTURES['VFR_TIMESTAMPS']]
         assert data['playback_duration_ticks'][-1] == 75 * scale
         assert Fraction(data['final_frame_seconds']) == Fraction(75, 1000)
-        assert [track['start_seconds'] for track in data['tracks']] == ['0', '0']
-        assert all(track['language_preserved'] for track in data['tracks'])
-        assert all(track['dispositions_preserved'] for track in data['tracks'])
+        assert [track['start_seconds'] for track in data['tracks'] if track['action'] != 'omitted'] == (
+            ['0'] if profile == 'comparison' else ['0', '0'])
+        retained = [track for track in data['tracks'] if track['action'] != 'omitted']
+        assert all(track['language_preserved'] for track in retained)
+        assert all(track['dispositions_preserved'] for track in retained)
     assert digest(source) == original
 
 
@@ -322,3 +335,22 @@ def test_temporal_variant_provenance_and_lossless_vfr(scene):
         manifest.update(0, analysis_identity='changed-approval')
     assert 'neighbor no longer matches' in cli('video-assembly-plan', 'pvrs', 'test',
                                                '--variant', 'sequence/temporal-blend', code=1)
+
+
+@pytest.mark.parametrize('file_options', [True, False])
+def test_large_vfr_duration_filter_uses_file_or_fails_closed(tmp_path, monkeypatch, file_options):
+    path = tmp_path / 'duration.bsf'
+    expression = assembly_media.duration_expression([40000, 80000] * 6000)
+    assert len(expression) > 131072
+
+    def probe(command, **kwargs):
+        assert command == ['ffmpeg', '-/bsf:v', str(path), '-version']
+        return subprocess.CompletedProcess(command, 0 if file_options else 1)
+
+    monkeypatch.setattr(subprocess, 'run', probe)
+    if file_options:
+        assert assembly_media.duration_filter_args(['ffmpeg'], path, expression) == ['-/bsf:v', str(path)]
+    else:
+        with pytest.raises(ValueError, match='exceed the safe FFmpeg command-line budget'):
+            assembly_media.duration_filter_args(['ffmpeg'], path, expression)
+    assert path.read_text() == f'setts=duration={expression}'
