@@ -1056,3 +1056,7 @@ matched 58-frame sailboat clip, approves each 33-frame CUDA window
 separately, and verifies both overlap candidates before deterministic
 assembly. Mac transport tests use mocked ComfyUI responses. Live acceptance
 requires separate approval.
+
+[Phase 7C.1 overlap diagnostics](docs/phase7c1-overlap-diagnostics.md) reads
+accepted candidates and ownership offline and reports color, boundaries,
+motion confidence, and transition classes without altering selected frames.

@@ -442,3 +442,32 @@ def test_live_staged_mismatch_blocks_before_submit(live_execution, monkeypatch):
     assert status['status'] == 'blocked'
     assert 'differ from the reviewed' in status['error']
     assert harness.posts == 0
+
+
+def test_overlap_diagnostics_preserves_inputs_and_uses_portable_media(execution, tmp_path):
+    import re
+    from app.overlap_diagnostics import diagnose
+
+    e = execution()
+    e.initialize()
+    e.advance(limit=2)
+    selection = e.publish_selection()
+    master = e.assemble()
+    comparison = e.assemble(preview=True)
+    original = {path: digest(path) for path in e.video.rglob('*')
+                if path.is_file() and not path.name.endswith(('-wal', '-shm'))}
+    truth = e.video.parent.parent / 'fixture' / 'truth'
+    report = diagnose(e, tmp_path / 'diagnostics', selection['sha256'], truth)
+    for link in re.findall(r'(?:href|src)="([^"]+)"', report.read_text()):
+        assert not Path(link).is_absolute() and (report.parent / link).is_file()
+    data = json.loads(report.with_name('diagnostics.json').read_text())
+    assert len(data['frames']) == 11 and len(data['transitions']) == 10
+    assert len(data['frames'][6]['candidates']) == 2
+    assert data['frames'][6]['direct_overlap'][0]['mask']['rgb_mae'] > 0
+    assert {path: digest(path) for path in original} == original
+    assert digest(Path(master['output'])) == master['output_sha256']
+    assert digest(Path(comparison['output'])) == comparison['output_sha256']
+    with pytest.raises(ValueError, match='SHA-256'):
+        diagnose(e, tmp_path / 'bad-diagnostics', '0'*64, truth)
+    no_truth = diagnose(e, tmp_path / 'no-truth', selection['sha256'])
+    assert not json.loads(no_truth.with_name('diagnostics.json').read_text())['truth_available']
