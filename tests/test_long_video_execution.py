@@ -471,3 +471,39 @@ def test_overlap_diagnostics_preserves_inputs_and_uses_portable_media(execution,
         diagnose(e, tmp_path / 'bad-diagnostics', '0'*64, truth)
     no_truth = diagnose(e, tmp_path / 'no-truth', selection['sha256'])
     assert not json.loads(no_truth.with_name('diagnostics.json').read_text())['truth_available']
+
+
+def test_photometric_truth_has_no_effect_on_fitting(execution, tmp_path, monkeypatch):
+    import numpy as np
+    from app import photometric_benchmark
+    from app.masks import validate_mask
+    from PIL import Image
+
+    e = execution()
+    e.initialize()
+    e.advance(limit=2)
+    selection = e.publish_selection()
+    immutable = {path: digest(path) for path in e.video.rglob('*.png')}
+    truth = e.video.parent.parent / 'fixture' / 'truth'
+    modified = tmp_path / 'other-truth'
+    shutil.copytree(truth, modified)
+    row = e.plan['frames'][6]
+    path = modified / f'{row["frame_id"]}.png'
+    pixels = np.array(Image.open(path))
+    mask = np.asarray(validate_mask(e.video / row['mask_path'], (row['width'], row['height']))) > 0
+    pixels[mask] = (10, 20, 30)
+    Image.fromarray(pixels).save(path)
+    monkeypatch.setattr(photometric_benchmark, 'render_videos', lambda *args: {})
+    reports = []
+    for name, references in [('a', truth), ('b', modified)]:
+        report = photometric_benchmark.benchmark(e, tmp_path / name, selection['sha256'], references)
+        reports.append(json.loads(report.with_name('benchmark.json').read_text()))
+    a, b = reports
+    assert a['fits'] == b['fits']
+    assert len(a['alternate_ownership_experiment']) == 2
+    assert a['variants']['V0']['frames']['6']['vs_truth'] != b['variants']['V0']['frames']['6']['vs_truth']
+    for key in photometric_benchmark.VARIANTS:
+        assert [entry['png_sha256'] for entry in a['variants'][key]['frames'].values()] == [
+            entry['png_sha256'] for entry in b['variants'][key]['frames'].values()]
+    assert digest(Path(selection['path'])) == selection['sha256']
+    assert {path: digest(path) for path in immutable} == immutable

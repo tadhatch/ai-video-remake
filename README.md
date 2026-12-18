@@ -1060,3 +1060,7 @@ requires separate approval.
 [Phase 7C.1 overlap diagnostics](docs/phase7c1-overlap-diagnostics.md) reads
 accepted candidates and ownership offline and reports color, boundaries,
 motion confidence, and transition classes without altering selected frames.
+
+[Phase 7C.2A photometric benchmark](docs/phase7c2a-photometric-benchmark.md)
+compares bounded corrections over published and alternate candidates
+offline, with separate verified assemblies and unchanged ownership.
