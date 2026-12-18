@@ -1,6 +1,5 @@
 """Versioned SQLite frame inventory and exact presentation-time selection."""
 import json
-import os
 import sqlite3
 from contextlib import closing, contextmanager
 from fractions import Fraction
@@ -76,6 +75,20 @@ def atomic_bytes(path, data):
             temporary.unlink(missing_ok=True)
 
 
+@contextmanager
+def writer_lock(directory):
+    # A separate SQLite lock serializes writers while per-frame commits stay visible.
+    path = directory / '.writer.sqlite3'
+    if path.is_symlink():
+        raise ValueError('Video writer lock must not be a symlink')
+    with closing(sqlite3.connect(path, timeout=0)) as lock:
+        try:
+            lock.execute('BEGIN EXCLUSIVE')
+        except sqlite3.OperationalError as error:
+            raise RuntimeError('Another video write operation is active') from error
+        yield
+
+
 class Manifest:
     def __init__(self, directory, db):
         self.directory = directory
@@ -96,18 +109,8 @@ class Manifest:
                 migrate(db, directory.name)
             yield cls(directory, db)
 
-    @contextmanager
     def writer(self):
-        # A separate SQLite lock serializes writers while per-frame commits stay visible.
-        path = self.directory / '.writer.sqlite3'
-        if path.is_symlink():
-            raise ValueError('Video writer lock must not be a symlink')
-        with closing(sqlite3.connect(path, timeout=0)) as lock:
-            try:
-                lock.execute('BEGIN EXCLUSIVE')
-            except sqlite3.OperationalError as error:
-                raise RuntimeError('Another video write operation is active') from error
-            yield
+        return writer_lock(self.directory)
 
     def setting(self, key, default=None):
         row = self.db.execute('SELECT value FROM settings WHERE key = ?', (key,)).fetchone()
@@ -192,11 +195,12 @@ def create_manifest(directory, path):
                      for index, pts, origin, duration, size in frame_inventory(path, metadata['video'])))
             check_stamp(path, stamp)
             migrate(db, directory.name)
-        try:
-            # Publish a complete inventory without replacing a concurrently created manifest.
-            os.link(temporary, final)
-        except FileExistsError:
-            raise ValueError('A video manifest was created concurrently; rerun the command') from None
+        # Share the writer lock so publication cannot replace an existing inventory.
+        with writer_lock(directory):
+            if final.exists() or final.is_symlink():
+                raise ValueError('A video manifest was created concurrently; rerun the command')
+            check_stamp(path, stamp)
+            temporary.rename(final)
     finally:
         temporary.unlink(missing_ok=True)
     return final

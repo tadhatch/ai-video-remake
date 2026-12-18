@@ -1068,3 +1068,7 @@ offline, with separate verified assemblies and unchanged ownership.
 [Phase 7C.2B offline correction](docs/phase7c2b-correction.md) exposes
 explicit correction modes after selection and verifies separate assemblies
 against their corrected frame sequence.
+
+[Phase 7D.1 extended acceptance](docs/phase7d1-extended-acceptance.md)
+adds a deterministic 240-frame fixture and scenario-level review across
+skipped windows, padding, sustained repairs and actual ownership changes.
