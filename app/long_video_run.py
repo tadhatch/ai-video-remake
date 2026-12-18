@@ -187,12 +187,19 @@ def main(argv=None):
     parser.add_argument('--live', action='store_true', help='Use the separate pc-video CUDA execution ledger')
     parser.add_argument('--models', type=Path, help='Existing checkpoint directory for live commands')
     parser.add_argument('plan', type=Path)
+    from .long_video_correction import MODES, correct
+
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ('init', 'status', 'window', 'run', 'resume', 'retry', 'validate', 'candidates',
-                 'select', 'assemble', 'report'):
+                 'select', 'assemble', 'report', 'correct'):
         command = commands.add_parser(name)
         if name in ('run', 'resume', 'retry'):
             command.add_argument('--approve-live', action='store_true')
+        if name == 'correct':
+            command.add_argument('--mode', choices=MODES, default='raw')
+            command.add_argument('--selection-sha256', required=True)
+            command.add_argument('--output', type=Path, required=True)
+            command.add_argument('--truth', type=Path)
         if name == 'report':
             command.add_argument('--truth', type=Path)
         if name in ('init', 'retry'):
@@ -236,6 +243,8 @@ def main(argv=None):
                 result = execution.publish_selection() if args.publish else execution.final_frames()
             case 'assemble':
                 result = execution.assemble(args.comparison)
+            case 'correct':
+                result = correct(execution, args.output, args.selection_sha256, args.mode, args.truth)
             case 'report':
                 result = {'report': str(execution_report(execution, args.truth))}
         print(dump(result))

@@ -93,3 +93,31 @@ def test_effectiveness_reports_no_op_for_refusal_and_unchanged_attempt(inputs):
     assert stats['applied'] == stats['changed_pixels_inside'] == 0
     summary = {key: {'effectiveness': stats} for key in VARIANTS}
     assert 'inconclusive for correction effectiveness' in effectiveness_verdict(summary)
+
+
+def test_adaptive_luminance_does_not_stack_offsets(inputs, monkeypatch):
+    from app import photometric_correction as component
+
+    source, mask = inputs
+    raw = source.copy()
+    raw[mask] = 114
+    variants, receipt = component.corrections(source, raw, mask, experimental=True)
+    assert receipt['variants']['V6']['photometric_fit'] == 'Lab'
+    assert np.array_equal(variants['V6'], variants['V4'])
+
+    original_fit = component.fit_residual
+
+    def reject_lab(values, *, channels, diagnostics):
+        fit = original_fit(values, channels=channels, diagnostics=diagnostics)
+        if channels == (0, 1, 2):
+            diagnostics['reason'] = 'test refusal'
+            return None
+        return fit
+
+    monkeypatch.setattr(component, 'fit_residual', reject_lab)
+    variants, receipt = component.corrections(source, raw, mask, experimental=True)
+    assert receipt['variants']['V4']['stages'] == {'photometric': False, 'boundary': True}
+    assert receipt['variants']['V4']['boundary_capped']
+    assert receipt['variants']['V6']['photometric_fit'] == 'luminance'
+    assert not np.array_equal(variants['V4'][mask], variants['V6'][mask])
+    assert np.array_equal(source[~mask], variants['V6'][~mask])

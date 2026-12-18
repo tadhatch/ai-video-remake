@@ -509,3 +509,42 @@ def test_photometric_truth_has_no_effect_on_fitting(execution, tmp_path, monkeyp
             entry['png_sha256'] for entry in b['variants'][key]['frames'].values()]
     assert digest(Path(selection['path'])) == selection['sha256']
     assert {path: digest(path) for path in immutable} == immutable
+
+
+def test_corrected_publication_replay_and_streams(execution, tmp_path, monkeypatch):
+    from app import photometric_benchmark
+    from app.long_video_correction import correct
+
+    e = execution(audio=True, options=('--fps', '25'))
+    e.initialize()
+    e.advance(limit=2)
+    selection = e.publish_selection()
+    root = tmp_path / 'corrected'
+    with monkeypatch.context() as patch:
+        def interrupt(*args):
+            raise KeyboardInterrupt
+        patch.setattr(photometric_benchmark, 'render_videos', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            correct(e, root, selection['sha256'], 'adaptive')
+    assert not list(root.rglob('correction.json'))
+    baseline = correct(e, root, selection['sha256'])
+    adaptive = correct(e, root, selection['sha256'], 'adaptive')
+    assert baseline['correction_id'] != adaptive['correction_id']
+    assert correct(e, root, selection['sha256'], 'adaptive') == adaptive
+    data = json.loads(Path(adaptive['metrics']).read_text())
+    master = data['videos']['V4']['master']
+    assert master['lossless_frames_verified'] == 6
+    assert master['max_timestamp_error_seconds'] == 0
+    assert {track['type'] for track in master['tracks']} == {'audio', 'subtitle'}
+    assert data['summary']['V4']['decoded_frames_changed_vs_v0'] > 0
+    ledger = json.loads(Path(selection['path']).read_text())
+    for index, row in enumerate(ledger['frames']):
+        raw_frame = Path(baseline['receipt']).parent / 'V0' / f'{index:06d}.png'
+        assert digest(raw_frame) == row['sha256']
+        if row['owner'] == 'source-png':
+            frame = Path(adaptive['receipt']).parent / 'V4' / f'{index:06d}.png'
+            assert digest(frame) == row['sha256']
+    assert digest(Path(selection['path'])) == selection['sha256']
+    (Path(adaptive['receipt']).parent / 'V4' / '000001.png').write_bytes(b'corrupt')
+    with pytest.raises(ValueError, match='artifact changed'):
+        correct(e, root, selection['sha256'], 'adaptive')

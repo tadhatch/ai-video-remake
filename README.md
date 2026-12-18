@@ -1064,3 +1064,7 @@ motion confidence, and transition classes without altering selected frames.
 [Phase 7C.2A photometric benchmark](docs/phase7c2a-photometric-benchmark.md)
 compares bounded corrections over published and alternate candidates
 offline, with separate verified assemblies and unchanged ownership.
+
+[Phase 7C.2B offline correction](docs/phase7c2b-correction.md) exposes
+explicit correction modes after selection and verifies separate assemblies
+against their corrected frame sequence.

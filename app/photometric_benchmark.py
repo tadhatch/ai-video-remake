@@ -11,206 +11,17 @@ import numpy as np
 from PIL import Image
 
 from . import assembly_media, video_assembly
-from .adaptive_composite import bands, taper
 from .long_video_execution import Execution, read
 from .long_video_live import LiveExecution
 from .masks import read_source, validate_mask
 from .native_video import write
 from .overlap_diagnostics import aggregates, preservation, rgb as load_rgb, render_crops, spatial, transition
-from .postprocess import reference_context, rgb, run_method
-from .temporal_metrics import lab_and_edge, motion_map, remap
 from .video_manifest import Manifest
 from .video_media import decode_frames, digest, probe_video
 
-VARIANTS = {'V0': 'Raw', 'V1': 'Bounded L*', 'V2': 'Bounded Lab', 'V3': 'Relative band',
-            'V4': 'Bounded Lab + relative band', 'V5': 'Screened Poisson'}
-LIMITS = np.array([5, 3, 3], np.float32)
-MIN_SAMPLES = 16
+from .photometric_correction import LIMITS, MIN_SAMPLES, VARIANTS, corrections, fit_residual, neighbor_reference
+
 VERSION = 2
-
-
-def fit_residual(values, *, channels=(0, 1, 2), diagnostics=None):
-    """Conservative channel offset with explicit rejection evidence."""
-    evidence = diagnostics if diagnostics is not None else {}
-    evidence.update(inlier_count=0, inlier_fraction=0.0, estimated_lab_offset=None,
-                    attenuated_lab_offset=None, capped_lab_offset=None)
-    if not len(values):
-        evidence['reason'] = 'no trusted boundary samples'
-        return None
-    median = np.median(values, axis=0)
-    error = np.abs(values - median)
-    inliers = np.all((error <= (5, 4, 4))[:, channels], axis=1)
-    estimate = np.zeros(3, np.float32)
-    estimate[list(channels)] = np.median(values[inliers][:, channels], axis=0) if inliers.any() else median[list(channels)]
-    attenuated = estimate * .75
-    capped = np.clip(attenuated, -LIMITS, LIMITS)
-    evidence.update(inlier_count=int(inliers.sum()), inlier_fraction=float(inliers.mean()),
-                    estimated_lab_offset=estimate.tolist(), attenuated_lab_offset=attenuated.tolist(),
-                    capped_lab_offset=capped.tolist(), rejected_fit_outliers=int((~inliers).sum()))
-    if inliers.sum() < MIN_SAMPLES:
-        evidence['reason'] = 'too few inliers'
-    elif inliers.mean() < .7:
-        evidence['reason'] = 'inlier fraction below 70%'
-    elif np.any(np.abs(median[list(channels)]) > np.array([18, 12, 12])[list(channels)]):
-        evidence['reason'] = 'median exceeds fit safety limits'
-    else:
-        evidence['reason'] = 'robust fit accepted'
-        return capped
-    return None
-
-
-def neighbor_reference(source, raw, mask, neighbor, neighbor_mask):
-    """Estimate a local translation using only supported unmasked neighborhoods."""
-    kernel = np.ones((25, 25), np.uint8)
-
-    def safe(image, holes):
-        if not holes.any():
-            return image
-        return cv2.inpaint(image, holes.astype(np.uint8), 3, cv2.INPAINT_TELEA)
-
-    x, y, valid, _ = motion_map(safe(neighbor, neighbor_mask), safe(source, mask))
-    expanded = cv2.dilate(mask.astype(np.uint8), kernel).astype(bool)
-    ring = cv2.dilate(mask.astype(np.uint8), np.ones((63, 63), np.uint8)).astype(bool) & ~expanded
-    invalid_neighbor = cv2.dilate(neighbor_mask.astype(np.uint8), kernel)
-    context = ring & valid & (remap(invalid_neighbor, x, y, cv2.INTER_NEAREST) == 0)
-    if context.sum() < 24 or context.sum() / max(1, ring.sum()) < .35:
-        return None, 'insufficient unmasked flow confidence'
-    yy, xx = np.mgrid[:mask.shape[0], :mask.shape[1]]
-    dx, dy = x - xx, y - yy
-    vx, vy = np.median(dx[context]), np.median(dy[context])
-    if np.quantile(np.hypot(dx[context]-vx, dy[context]-vy), .8) > .8:
-        return None, 'inconsistent local translation'
-    tx, ty = np.float32(xx + vx), np.float32(yy + vy)
-    within = (tx >= 0) & (tx < mask.shape[1]-1) & (ty >= 0) & (ty < mask.shape[0]-1)
-    available = within & (remap(cv2.dilate(neighbor_mask.astype(np.uint8), np.ones((5, 5), np.uint8)),
-                               tx, ty, cv2.INTER_NEAREST) == 0)
-    aligned = remap(neighbor, tx, ty)
-    if (context & available).sum() < 24 or np.median(np.abs(
-            aligned[context & available].astype(float) - source[context & available])) > 9:
-        return None, 'unreliable unmasked correspondence'
-    target_lab, target_edge = lab_and_edge(raw)
-    aligned_lab, aligned_edge = lab_and_edge(aligned)
-    residual = aligned_lab - target_lab
-    usable = (mask & available & (target_edge < 3) & (aligned_edge < 3)
-              & (np.linalg.norm(residual, axis=2) < 19))
-    if usable.sum() / mask.sum() < .35:
-        return None, 'occlusion or generated structure disagreement'
-    offset = fit_residual(residual[usable])
-    if offset is None:
-        return None, 'inconsistent aligned photometry'
-    return offset, 'aligned unmasked neighbor'
-
-
-def corrections(source, raw, mask, neighbors=()):
-    """Fit from source and candidates only. There is no truth input to this API."""
-    preservation(source, raw, mask)
-    variants = {key: raw.copy() for key in VARIANTS}
-    decisions = {key: {'status': 'baseline' if key == 'V0' else 'refused', 'reason': 'published raw baseline'}
-                 for key in VARIANTS}
-    receipt = {'state': 'clean skip' if not mask.any() else 'evaluated', 'variants': decisions,
-               'boundary_sample_count': 0, 'trusted_samples': 0, 'rejected_samples': 0,
-               'rejection_reasons': {}, 'fits': {}, 'motion': {'eligible': False, 'reason': 'no reliable Lab fit'}}
-    if not mask.any():
-        for key in VARIANTS:
-            if key != 'V0':
-                decisions[key] = {'status': 'clean skip', 'reason': 'authoritative mask is empty'}
-        return variants, receipt
-
-    context = reference_context(mask, 1.5, 1)
-    original_lab, original_edge = lab_and_edge(raw)
-    offsets = {}
-    single_component = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)[0] == 2
-
-    def record(key, reason, pixels=None, **details):
-        if pixels is not None:
-            variants[key] = pixels
-        decisions[key] = {'status': 'refused' if pixels is None else
-                          'no pixel change' if np.array_equal(raw, pixels) else 'applied',
-                          'reason': reason, **details}
-
-    def convert(change):
-        adjusted = raw.copy()
-        active = mask & np.any(change != 0, axis=-1)
-        adjusted[active] = rgb(original_lab + np.asarray(change, dtype=np.float32))[active]
-        return adjusted
-
-    if context is not None:
-        distance, boundary, samples, iy, ix, count = context
-        residual = original_lab[iy, ix] - original_lab
-        boundary_values = residual[boundary][samples]
-        edge_rejected = original_edge[boundary][samples] > 8
-        color_rejected = np.linalg.norm(boundary_values, axis=1) > 22
-        trusted = ~(edge_rejected | color_rejected)
-        receipt.update(boundary_sample_count=count, trusted_samples=int(trusted.sum()),
-                       rejected_samples=int((~trusted).sum()),
-                       rejection_reasons={'edge_only': int((edge_rejected & ~color_rejected).sum()),
-                                          'residual_only': int((color_rejected & ~edge_rejected).sum()),
-                                          'edge_and_residual': int((edge_rejected & color_rejected).sum())})
-        # Keep the existing boundary prefilter and coverage threshold for both fits.
-        for key, channels in (('V1', (0,)), ('V2', (0, 1, 2))):
-            evidence = {}
-            receipt['fits'][key] = evidence
-            offset = fit_residual(boundary_values[trusted], channels=channels, diagnostics=evidence)
-            if not single_component:
-                evidence['reason'] = 'global offset withheld for disconnected repairs'
-            elif trusted.mean() < .55:
-                evidence['reason'] = 'trusted boundary fraction below 55%'
-            elif offset is not None:
-                offsets[key] = offset
-            record(key, evidence['reason'])
-    else:
-        for key in ('V1', 'V2'):
-            receipt['fits'][key] = {'reason': 'no outside-mask boundary', 'inlier_count': 0,
-                                    'inlier_fraction': 0.0, 'estimated_lab_offset': None,
-                                    'attenuated_lab_offset': None, 'capped_lab_offset': None}
-            record(key, 'no outside-mask boundary')
-
-    lab_offset = offsets.get('V2')
-    if lab_offset is not None:
-        temporal, attempts = [], []
-        for neighbor, neighbor_mask in neighbors:
-            match, reason = neighbor_reference(source, raw, mask, neighbor, neighbor_mask)
-            if match is not None and np.all(np.abs(match - lab_offset) <= (3, 2, 2)):
-                temporal.append(match)
-            elif match is not None:
-                reason = 'neighbor disagrees with boundary fit'
-            attempts.append(reason)
-        if temporal:
-            lab_offset = np.clip(.75 * lab_offset + .25 * np.median(temporal, axis=0), -LIMITS, LIMITS)
-        receipt['motion'] = {'eligible': bool(neighbors), 'accepted_neighbors': len(temporal),
-                             'reason': 'neighbor confidence checks evaluated' if neighbors else 'no same-scene neighbors',
-                             'neighbor_evidence': attempts}
-        receipt['fits']['V2']['applied_lab_offset'] = lab_offset.tolist()
-        record('V2', 'robust Lab fit accepted', convert(lab_offset))
-    if 'V1' in offsets:
-        record('V1', 'robust luminance fit accepted', convert(offsets['V1']))
-
-    # Phase 6H uses the nearest known boundary, clipped residual and relative taper.
-    band_eligible = context is not None and receipt['boundary_sample_count'] >= MIN_SAMPLES
-    band_reason = 'sufficient outside-mask boundary samples' if band_eligible else 'insufficient outside-mask boundary samples'
-    if band_eligible:
-        band = .65 * taper(distance, bands(mask, distance))
-        record('V3', band_reason, convert(np.clip(residual, -20, 20) * band[..., None]))
-    else:
-        record('V3', band_reason)
-
-    stages = {'photometric': lab_offset is not None, 'boundary': band_eligible}
-    if all(stages.values()):
-        remaining = np.clip(residual - lab_offset, -20, 20) * band[..., None]
-        record('V4', 'both stages eligible', convert(np.clip(lab_offset + remaining, -LIMITS, LIMITS)), stages=stages)
-    elif any(stages.values()):
-        key = 'V2' if stages['photometric'] else 'V3'
-        partial = variants['V2'] if stages['photometric'] else convert(
-            np.clip(np.clip(residual, -20, 20) * band[..., None], -LIMITS, LIMITS))
-        record('V4', f'partial application: {key} stage only', partial, stages=stages)
-    else:
-        record('V4', 'neither stage eligible', stages=stages)
-
-    poisson, info = run_method('poisson', Image.fromarray(source), Image.fromarray(raw),
-                               Image.fromarray(mask.astype(np.uint8) * 255))
-    record('V5', 'screened Poisson context accepted' if info['state'] == 'completed' else info['state'],
-           np.asarray(poisson) if info['state'] == 'completed' else None, algorithm=info)
-    return variants, receipt
 
 
 def pixel_changes(raw, pixels, mask):
@@ -307,7 +118,7 @@ def report(data):
         return escape(json.dumps(obj, indent=2))
 
     sections = []
-    for key, label in VARIANTS.items():
+    for key, label in data.get('labels', VARIANTS).items():
         sections.append(f'<h2>{key} · {label}</h2><video controls preload="metadata" src="{key}/comparison.mp4"></video>'
                         f'<p><a href="{key}/master.mkv">Verified lossless master</a></p>'
                         f'<p><strong>{data["summary"][key]["effectiveness"]["result"]}</strong></p>'
@@ -319,7 +130,8 @@ def report(data):
         images = ''.join(f'<figure><img src="{a["asset"]}" alt="{escape(a["label"])}">'
                          f'<figcaption>{escape(a["label"])}</figcaption></figure>' for a in row['images'])
         sections.append(f'<details open><summary>Frame {row["index"]} · {escape(row["pts"])} s · '
-                        f'{escape(row["owner"])}</summary>{images}</details>')
+                        f'{escape(row["owner"])}</summary>{images}'
+                        f'<pre>{show(data["fits"][row["index"]]["variants"])}</pre></details>')
     return f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Photometric benchmark</title>
 <style>body{{font:16px system-ui;max-width:80rem;margin:2rem auto;padding:0 1rem;background:#faf9f5}}
 video,img{{max-width:100%}} figure{{display:inline-block;margin:.5rem}} pre{{white-space:pre-wrap}}</style>
@@ -328,12 +140,22 @@ video,img{{max-width:100%}} figure{{display:inline-block;margin:.5rem}} pre{{whi
 <p>{escape(data["effectiveness_verdict"])}</p>
 <p>Review playback for flashing, and compare core and edge errors before drawing a conclusion.
 The benchmark does not choose an ownership or correction winner.</p>
-<button onclick="document.querySelectorAll('video').forEach(v=>v.playbackRate=1)">Normal speed</button>
-<button onclick="document.querySelectorAll('video').forEach(v=>v.playbackRate=.5)">Half speed</button>
+<button onclick="syncPlayback(1)">Play together · normal speed</button>
+<button onclick="syncPlayback(.5)">Play together · half speed</button>
+<button onclick="document.querySelectorAll('video').forEach(v=>v.pause())">Pause all</button>
+<script>
+function syncPlayback(rate) {{
+  const videos = Array.from(document.querySelectorAll('video'));
+  const time = videos[0].currentTime;
+  videos.forEach(video => {{ video.currentTime = time; video.playbackRate = rate; }});
+  videos.forEach(video => video.play().catch(() => {{}}));
+}}
+</script>
 {''.join(sections)}</html>"""
 
 
-def benchmark(execution, output, selection_sha, truth):
+def benchmark(execution, output, selection_sha, truth, *, labels=None, identity=None):
+    labels = VARIANTS if labels is None else labels
     if output.exists() or output.is_symlink() or output.resolve().is_relative_to(execution.video.resolve()):
         raise ValueError('Choose a new benchmark directory outside the accepted video')
     if truth is not None and output.resolve().is_relative_to(truth.resolve()):
@@ -375,9 +197,9 @@ def benchmark(execution, output, selection_sha, truth):
     with TemporaryDirectory(dir=output.parent, prefix='.photometric-') as scratch:
         stage = Path(scratch) / 'benchmark'
         stage.mkdir()
-        paths = {key: [] for key in VARIANTS}
-        frames = {key: [] for key in VARIANTS}
-        for key in VARIANTS:
+        paths = {key: [] for key in labels}
+        frames = {key: [] for key in labels}
+        for key in labels:
             (stage / key).mkdir()
         alternates, crops, fits = [], [], []
         for i, selected_frame in enumerate(selected['frames']):
@@ -387,7 +209,8 @@ def benchmark(execution, output, selection_sha, truth):
             path = Path(selected_frame['path'])
             inputs[path] = selected_frame['sha256']
             raw = load_rgb(path, (source.shape[1], source.shape[0]))
-            variants, fit = corrections(source, raw, mask, neighbors)
+            variants, fit = corrections(source, raw, mask, neighbors, **({'experimental': True} if 'V6' in labels else {}))
+            variants = {key: variants[key] for key in labels}
             fits.append({'index': i, 'owner': selected_frame['owner'], **fit})
             for key, pixels in variants.items():
                 preservation(source, pixels, mask)
@@ -404,10 +227,10 @@ def benchmark(execution, output, selection_sha, truth):
                                     'owner': selected_frame['owner'], 'kind': 'repaired' if mask.any() else 'original'})
             if mask.any():
                 views = [('Source and boundary', source), *([('Truth', reference)] if reference is not None else []),
-                         *((f'{k} {VARIANTS[k]}', v) for k, v in variants.items())]
+                         *((f'{k} {labels[k]}', v) for k, v in variants.items())]
                 crops.append({'index': i, 'pts': rows[i]['source_pts'], 'owner': selected_frame['owner'],
                               'images': render_crops(stage, i, mask, views)})
-            if len(selected_frame['repair_candidates']) > 1:
+            if identity is None and len(selected_frame['repair_candidates']) > 1:
                 for window in selected_frame['repair_candidates']:
                     manifest = windows[window][str(i)]
                     alternate_path = Path(manifest['path'])
@@ -467,9 +290,17 @@ def benchmark(execution, output, selection_sha, truth):
                 'evaluation_basis': 'matched truth' if truth is not None else 'damaged source temporal delta and raw spatial delta',
                 'input_hashes': {str(p): h for p, h in inputs.items()}, 'variants': results, 'summary': summary,
                 'alternate_ownership_experiment': alternates, 'crops': crops, 'fits': fits, 'videos': videos}
-        data['effectiveness_verdict'] = effectiveness_verdict(summary)
+        data['effectiveness_verdict'] = effectiveness_verdict(summary) if identity is None else (
+            'Raw baseline.' if len(labels) == 1 else f"Correction result: {summary[next(reversed(labels))]['effectiveness']['result']}.")
+        if identity is not None:
+            data['labels'] = labels
         write(stage / 'benchmark.json', data)
         (stage / 'review.html').write_text(report(data), encoding='utf-8')
+        if identity is not None:
+            write(stage / 'correction.json', {'identity': identity, 'inputs': data['input_hashes'],
+                  'fits': fits, 'frames': {key: value['frames'] for key, value in results.items()},
+                  'outputs': {str(file.relative_to(stage)): digest(file)
+                              for file in sorted(stage.rglob('*')) if file.is_file()}})
         if any(digest(path) != expected for path, expected in inputs.items()):
             raise ValueError('An accepted input changed during the benchmark')
         if output.exists():
