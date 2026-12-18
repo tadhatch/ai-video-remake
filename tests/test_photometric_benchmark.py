@@ -19,8 +19,8 @@ def test_conservative_luminance_and_chrominance(inputs, color):
     raw = source.copy()
     raw[mask] = color
     variants, fit = corrections(source, raw, mask)
-    assert fit['state'] == 'fitted'
-    assert np.all(np.abs(fit['bounded_lab_shift']) <= LIMITS)
+    assert fit['variants']['V2']['status'] == 'applied'
+    assert np.all(np.abs(fit['fits']['V2']['applied_lab_offset']) <= LIMITS)
     assert spatial(source, variants['V2'], mask)['mask']['rgb_mae'] < spatial(source, raw, mask)['mask']['rgb_mae']
     assert np.array_equal(variants['V3'][48, 48], raw[48, 48])
     assert all(np.array_equal(result[~mask], source[~mask]) for result in variants.values())
@@ -46,8 +46,13 @@ def test_unreliable_boundary_and_motion_abstain(inputs):
     raw = source.copy()
     raw[mask] = (250, 20, 186)
     variants, fit = corrections(source, raw, mask)
-    assert 'fallback' in fit['state']
-    assert all(np.array_equal(value, raw) for value in variants.values())
+    assert fit['variants']['V1']['status'] == fit['variants']['V2']['status'] == 'refused'
+    assert fit['rejected_samples'] == fit['boundary_sample_count']
+    assert fit['variants']['V4']['stages'] == {'photometric': False, 'boundary': True}
+    for key in ('V3', 'V4', 'V5'):
+        assert fit['variants'][key]['status'] == 'applied'
+        assert np.any(variants[key][mask] != raw[mask])
+        assert np.array_equal(variants[key][~mask], source[~mask])
     assert neighbor_reference(source, raw, mask, source, mask)[0] is None
     vector = fit_residual(np.tile([12, -8, 9], (32, 1)))
     assert np.array_equal(vector, [5, -3, 3])
@@ -63,4 +68,28 @@ def test_moving_edges_are_not_inserted_from_neighbor(inputs):
     assert np.array_equal(variants['V0'], raw)
     assert variants['V2'][48, 46, 0] < variants['V2'][48, 49, 0]
     assert np.array_equal(variants['V2'][~mask], source[~mask])
-    assert fit.get('accepted_neighbor_count', 0) == 0
+    assert fit['motion']['accepted_neighbors'] == 0
+
+
+def test_full_mask_abstains_and_empty_mask_skips(inputs):
+    source, mask = inputs
+    for area, status in [(np.ones_like(mask), 'refused'), (np.zeros_like(mask), 'clean skip')]:
+        variants, receipt = corrections(source, source, area)
+        assert all(receipt['variants'][key]['status'] == status for key in variants if key != 'V0')
+        assert all(np.array_equal(value, source) for value in variants.values())
+
+
+def test_effectiveness_reports_no_op_for_refusal_and_unchanged_attempt(inputs):
+    from app.photometric_benchmark import VARIANTS, effectiveness, effectiveness_verdict, pixel_changes
+
+    source, mask = inputs
+    changes = pixel_changes(source, source.copy(), mask)
+    stats = effectiveness([
+        {'correction': {'status': 'refused'}, 'pixel_changes': changes},
+        {'correction': {'status': 'no pixel change'}, 'pixel_changes': changes},
+    ])
+    assert stats['result'] == 'NO-OP'
+    assert stats['refused'] == stats['corrections_attempted'] == stats['no pixel change'] == 1
+    assert stats['applied'] == stats['changed_pixels_inside'] == 0
+    summary = {key: {'effectiveness': stats} for key in VARIANTS}
+    assert 'inconclusive for correction effectiveness' in effectiveness_verdict(summary)

@@ -1,4 +1,4 @@
-# Phase 7C.2A offline photometric benchmark
+# Phase 7C.2A.1 offline photometric benchmark
 
 The accepted Phase 7C.1 sailboat measurement reported a mean activation
 and deactivation RGB residual of 14.983135 over eight transitions, mean
@@ -21,9 +21,17 @@ outside the authoritative mask. It filters edge and color outliers, uses
 a robust median with minimum sample and inlier support, and reduces the
 estimated offset by 25%. V1, V2 and V4 have channel caps of 5, 3 and 3 Lab
 units. V3 and V5 retain their existing relative-band and Poisson bounds.
-Disconnected repairs and unreliable boundary matches all fall back to
-the raw candidate. The report records each refusal. Nearby same-scene
-frames can refine the offset when hole-excluded flow context supports a
+Global photometric fits abstain on disconnected repairs and unreliable
+matches. Relative-width blending checks boundary support independently.
+Screened Poisson uses its own context validation. The combined variant
+records partial application and retains its channel caps. The report
+labels clean skips, refusals, and eligible attempts that quantize back to
+raw. It compares decoded master hashes against the exact metric inputs.
+When all five experimental variants match raw, the benchmark reports
+technically valid output and inconclusive correction effectiveness.
+V1 tests fit consistency on luminance alone, with the same boundary
+prefilter and luminance thresholds as V2. Nearby same-scene frames
+can refine the Lab offset when hole-excluded flow context supports a
 coherent local translation, the unmasked correspondence agrees, and
 aligned photometry agrees with the boundary fit. Flow is used to choose
 samples. Corrections never paste neighboring pixels or damaged pixels.
@@ -51,8 +59,8 @@ Copy the entire directory for offline browser playback.
 
 ## Rasputin
 
-Run in Ubuntu WSL2. The block updates a clean checkout and reads the existing
-accepted selection and writes a new benchmark directory. ComfyUI and
+Run in Ubuntu WSL2. The block updates the clean checkout, reads the
+accepted selection and writes a fresh benchmark directory. ComfyUI and
 GPU telemetry are unnecessary.
 
 ```bash
@@ -74,7 +82,7 @@ hash=87fea3fb48cb71e34088d03700e147015d80c5c1749ba438ed50ed33f3ac061c
 expected=ce8bfa0223fc07f6e7bf1f6873558358b10757c90f9a86ad6ac02099cd66727f
 plan="$video/long-video-plans/$hash/plan.json"
 selection="${plan%/*}/live-cuda/selected-frames.json"
-out="projects/pvrs/benchmarks/phase7c2a-sailboat-live-$(date -u +%Y%m%dT%H%M%SZ)"
+out="projects/pvrs/benchmarks/phase7c2a1-sailboat-live-$(date -u +%Y%m%dT%H%M%SZ)"
 test -f "$plan"
 test -d "$fixture/truth"
 printf '%s  %s\n' "$expected" "$selection" | sha256sum --check --strict
@@ -88,6 +96,8 @@ import sys
 from pathlib import Path
 
 data = json.loads(Path(sys.argv[1]).read_text())
+assert data["schema"] == 2
+print(data["effectiveness_verdict"])
 print("Variant   RGB MAE    ΔE76   Edge MAE   Activation   Deactivation")
 for name, row in data["summary"].items():
     scores = row["means_vs_truth"]
@@ -96,6 +106,7 @@ for name, row in data["summary"].items():
     off = groups["repaired-to-original"]["fixed_masked_rgb_error"]["mean"]
     master = data["videos"][name]["master"]
     assert master["lossless_frames_verified"] == 58
+    print(name, row["effectiveness"])
     print(f'{name:7} {scores["rgb_mae"]:9.4f} {scores["delta_e76"]:8.4f} '
           f'{scores["luma_edge_mae"]:10.4f} {on:12.4f} {off:14.4f}')
 PYMETRICS

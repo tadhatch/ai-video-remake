@@ -493,12 +493,14 @@ def test_photometric_truth_has_no_effect_on_fitting(execution, tmp_path, monkeyp
     mask = np.asarray(validate_mask(e.video / row['mask_path'], (row['width'], row['height']))) > 0
     pixels[mask] = (10, 20, 30)
     Image.fromarray(pixels).save(path)
-    monkeypatch.setattr(photometric_benchmark, 'render_videos', lambda *args: {})
     reports = []
     for name, references in [('a', truth), ('b', modified)]:
         report = photometric_benchmark.benchmark(e, tmp_path / name, selection['sha256'], references)
         reports.append(json.loads(report.with_name('benchmark.json').read_text()))
+        monkeypatch.setattr(photometric_benchmark, 'render_videos', lambda *args: {})
     a, b = reports
+    assert a['summary']['V5']['decoded_frames_changed_vs_v0'] > 0
+    assert a['variants']['V5']['frames']['6']['vs_raw']['mask']['rgb_mae'] > 0
     assert a['fits'] == b['fits']
     assert len(a['alternate_ownership_experiment']) == 2
     assert a['variants']['V0']['frames']['6']['vs_truth'] != b['variants']['V0']['frames']['6']['vs_truth']
