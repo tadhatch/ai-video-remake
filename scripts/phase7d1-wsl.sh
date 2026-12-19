@@ -57,11 +57,11 @@ restore_7d() {
   py=.venv/bin/python
   models=/home/tad/ai-video-data/models
   export COMFY_URL=http://127.0.0.1:18188
-  video=phase7d1-extended-live
+  video="${1:-phase7d1-extended-live}"
   fixture="projects/pvrs/fixtures/$video"
   local plans=(projects/pvrs/videos/"$video"/long-video-plans/*/plan.json)
   if [ "${#plans[@]}" -ne 1 ] || [ ! -f "${plans[0]}" ]; then
-    printf '%s\n' 'Expected exactly one existing Phase 7D.1 plan.' >&2
+    printf '%s\n' 'Expected exactly one existing acceptance plan.' >&2
     return 1
   fi
   plan="${plans[0]}"

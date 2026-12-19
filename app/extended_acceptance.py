@@ -17,13 +17,21 @@ from .scaling_fixture import SIZE, frame
 from .video_media import digest, frame_inventory, probe_video
 
 COUNT = 240
+LONG_COUNT = 1440
 FPS = 12
 SEED = 42
 SCENARIOS = {'isolated': (10, 110, 239), 'short': range(65, 70),
              'sustained': range(140, 156), 'ownership-boundary': range(25, 33)}
 
 
-def prepare(output):
+LONG_SCENARIOS = {'isolated': (10, 200, 490, 1000, 1439),
+                  'short': (*range(65, 70), *range(1100, 1105)),
+                  'sustained': (*range(274, 338), *range(700, 745)),
+                  'ownership-boundary': range(25, 33)}
+
+
+def prepare(output, count=COUNT):
+    scenarios = SCENARIOS if count == COUNT else LONG_SCENARIOS
     if output.exists():
         raise ValueError('Choose a new fixture directory')
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -34,13 +42,13 @@ def prepare(output):
         for group in ('damaged', 'masks', 'truth'):
             (stage / group).mkdir(parents=True, exist_ok=True)
         rows = []
-        for index in range(COUNT):
-            position = round(40 + 34 * math.sin(index * math.tau / COUNT))
+        for index in range(count):
+            position = round(40 + 34 * math.sin(index * math.tau / count))
             original, _, _, _ = frame(position)
-            light = 5 * math.sin(index * math.tau / COUNT)
+            light = 5 * math.sin(index * math.tau / count)
             original = Image.fromarray(np.rint(np.clip(np.asarray(original).astype(float) + light + grain,
                                                       0, 255)).astype(np.uint8))
-            labels = [name for name, indices in SCENARIOS.items() if index in indices]
+            labels = [name for name, indices in scenarios.items() if index in indices]
             mask = Image.new('L', SIZE)
             bounds = None
             if labels:
@@ -64,7 +72,7 @@ def prepare(output):
         metadata, _ = probe_video(source)
         base = Fraction(metadata['video']['time_base'])
         actual = list(frame_inventory(source, metadata['video']))
-        if ([row[1] * base for row in actual] != [Fraction(i, FPS) for i in range(COUNT)]
+        if ([row[1] * base for row in actual] != [Fraction(i, FPS) for i in range(count)]
                 or any(row[3] is None or row[3] * base != Fraction(1, FPS) for row in actual)):
             raise ValueError('Fixture did not encode the exact 12 FPS timeline')
         write(stage / 'fixture.json', {'seed': SEED, 'source_sha256': digest(source), 'frames': rows})
@@ -101,7 +109,7 @@ def inspect(plan_path, fixture):
         previous = row
     windows = [{'id': w['id'], 'range': w['source_range'], 'state': w['initial_state'],
                 'slots': len(w['model_slots']), 'padding': w['padding_frames']} for w in plan['windows']]
-    if (len(rows) != COUNT or not changes or not any(w['state'] == 'skipped' for w in windows)
+    if (len(rows) not in (COUNT, LONG_COUNT) or not changes or not any(w['state'] == 'skipped' for w in windows)
             or not any(w['padding'] and w['state'] == 'planned' for w in windows)):
         raise ValueError('Fixture does not exercise the required plan cases')
     return {'plan_hash': stored['plan_hash'], 'rows': rows, 'windows': windows,
@@ -122,6 +130,7 @@ def review(plan, fixture, root, diagnostic):
     result['direct_overlap'] = [{'index': row['index'], 'candidates': row['direct_overlap']}
                                 for row in overlap['frames'] if row['direct_overlap']]
     result['modes'] = {}
+    count = len(result['rows'])
     links = []
     for mode, key in [('raw', 'V0'), ('adaptive', 'V4'), ('adaptive-luminance', 'V6')]:
         path = json.loads((root / f'{mode}.json').read_text())
@@ -131,12 +140,12 @@ def review(plan, fixture, root, diagnostic):
         rows = data['variants'][key]['frames']
         transitions = data['variants'][key]['transitions']
         master = data['videos'][key]['master']
-        hashes = [rows[str(index)]['pixel_changes']['rgb_sha256'] for index in range(COUNT)]
+        hashes = [rows[str(index)]['pixel_changes']['rgb_sha256'] for index in range(count)]
         tolerance = master['timestamp_tolerance_seconds']
-        if (master['lossless_frames_verified'] != COUNT or master['decoded_rgb_sha256'] != hashes
-                or len(master['pts_ticks']) != COUNT
+        if (master['lossless_frames_verified'] != count or master['decoded_rgb_sha256'] != hashes
+                or len(master['pts_ticks']) != count
                 or master['max_timestamp_error_seconds'] > tolerance
-                or abs(Fraction(master['video_duration_seconds']) - Fraction(COUNT, FPS)) > tolerance):
+                or abs(Fraction(master['video_duration_seconds']) - Fraction(count, FPS)) > tolerance):
             raise ValueError(f'{mode} master verification differs')
         if data['summary'][key]['effectiveness']['changed_pixels_outside']:
             raise ValueError(f'{mode} changed outside-mask pixels')
@@ -190,7 +199,9 @@ function play(r){{const vs=[...{videos}];jump(vs[0].currentTime);vs.forEach(v=>{
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    commands.add_parser('prepare').add_argument('fixture', type=Path)
+    preparation = commands.add_parser('prepare')
+    preparation.add_argument('fixture', type=Path)
+    preparation.add_argument('--count', type=int, choices=(COUNT, LONG_COUNT), default=COUNT)
     for name in ('inspect', 'review'):
         command = commands.add_parser(name)
         command.add_argument('plan', type=Path)
@@ -200,7 +211,7 @@ def main():
             command.add_argument('diagnostic', type=Path)
     args = parser.parse_args()
     if args.command == 'prepare':
-        prepare(args.fixture)
+        prepare(args.fixture, args.count)
     else:
         result = inspect(args.plan, args.fixture) if args.command == 'inspect' else review(
             args.plan, args.fixture, args.root, args.diagnostic)

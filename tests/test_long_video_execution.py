@@ -548,3 +548,124 @@ def test_corrected_publication_replay_and_streams(execution, tmp_path, monkeypat
     (Path(adaptive['receipt']).parent / 'V4' / '000001.png').write_bytes(b'corrupt')
     with pytest.raises(ValueError, match='artifact changed'):
         correct(e, root, selection['sha256'], 'adaptive')
+
+
+@pytest.mark.parametrize('fault,expected', [
+    ('preflight', 'blocked'), ('failed', 'failed'), ('uncertain', 'uncertain'), ('corrupt', 'corrupt'),
+])
+def test_batch_stops_at_first_failed_window(execution, fault, expected):
+    from app.long_video_batch import execute_batch, propose, progress
+
+    e = execution()
+    e.initialize()
+    proposal = propose(e, limit=2)
+    with pytest.raises(ValueError, match=f'state {expected}'):
+        execute_batch(e, None, 2, proposal['approval_token'], faults={'w000001': fault})
+    receipt, = (e.root / 'batches').glob('*.json')
+    state = progress(e, json.loads(receipt.read_text()))
+    assert state['state'] == 'stopped'
+    assert state['windows']['w000001']['state'] == expected
+    assert e.attempts('w000002') == []
+    with pytest.raises(ValueError, match='explicit recovery'):
+        propose(e, limit=2)
+
+
+def test_batch_approval_recovery_and_corrupt_completed_artifacts(execution):
+    from app.long_video_batch import execute_batch, propose
+
+    e = execution()
+    e.initialize()
+    offer = propose(e, limit=2)
+    with pytest.raises(ValueError, match='approve'):
+        execute_batch(e, None, 2, 'wrong')
+    with pytest.raises(ValueError, match='queued'):
+        execute_batch(e, None, 2, offer['approval_token'], faults={'w000001': 'interrupt'})
+    queued = e.attempts('w000001')[0][1]['prompt_id']
+    assert e.advance(resume=True)[0]['prompt_id'] == queued
+    assert not e.advance(resume=True)
+    assert len(e.attempts('w000001')) == 1
+    with pytest.raises(ValueError, match='approve'):
+        execute_batch(e, None, 2, offer['approval_token'])
+    fresh = propose(e, limit=2)
+    assert [win['id'] for win in fresh['windows']] == ['w000002']
+    folder, state = e.attempts('w000001')[0]
+    file = next((folder / 'outputs' / 'candidates').glob('*.png'))
+    file.write_bytes(b'corrupt')
+    with pytest.raises(ValueError, match='hash changed'):
+        execute_batch(e, None, 2, fresh['approval_token'])
+    assert e.attempts('w000002') == []
+
+
+def test_batch_approval_binds_limit_and_detects_external_edits(execution):
+    from app.long_video_batch import execute_batch, propose
+    from app.native_video import write
+
+    e = execution()
+    e.initialize()
+    offer = propose(e, limit=2)
+    with pytest.raises(ValueError, match='approve'):
+        execute_batch(e, None, 3, offer['approval_token'])
+    approval = e.root / 'approval.json'
+    data = json.loads(approval.read_text())
+    write(approval, {**data, 'review': 'changed'})
+    with pytest.raises(ValueError, match='approve'):
+        execute_batch(e, None, 2, offer['approval_token'])
+
+    def external_edit(progress):
+        write(approval, {**data, 'review': 'changed during checkpoint'})
+
+    current = propose(e, limit=2)
+    with pytest.raises(ValueError, match='ledger changed before window submission'):
+        execute_batch(e, None, 2, current['approval_token'], emit=external_edit)
+    assert all(not e.attempts(name) for name in e.windows)
+
+
+def test_live_batch_holds_transport_and_execution_locks(live_execution):
+    from app.long_video_batch import execute_batch, propose
+
+    e, harness = live_execution()
+    e.initialize()
+    offer = propose(e, limit=2)
+
+    def against_active_batch(progress):
+        with pytest.raises(ValueError, match='owns the CUDA transport'):
+            e.advance('w000002', approve_live=True)
+        with pytest.raises(ValueError, match='owns the execution lock'):
+            with e.lock():
+                pytest.fail('The execution lock was released between windows')
+
+    receipt = execute_batch(e, None, 2, offer['approval_token'], approve_live=True, emit=against_active_batch)
+    assert json.loads(receipt.read_text())['state'] == 'completed'
+    assert harness.posts == 2
+
+
+@pytest.mark.parametrize('after_completion', [False, True])
+def test_batch_checkpoint_interruption_never_submits_next_window(execution, monkeypatch, after_completion):
+    from app import long_video_batch as batch
+
+    e = execution()
+    e.initialize()
+    proposal = batch.propose(e, limit=2)
+    replace = Path.replace
+
+    def interrupt(path, destination):
+        if destination.parent.name == 'batches':
+            record = json.loads(path.read_text())
+            if record['state'] == 'running' and bool(record['completed_attempts']) == after_completion:
+                if after_completion:
+                    assert json.loads(destination.read_text())['completed_attempts'] == {}
+                else:
+                    assert not destination.exists()
+                raise KeyboardInterrupt
+        return replace(path, destination)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, 'replace', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            batch.execute_batch(e, None, 2, proposal['approval_token'])
+    receipt, = (e.root / 'batches').glob('*.json')
+    assert json.loads(receipt.read_text())['state'] == 'interrupted'
+    assert len(e.attempts('w000001')) == int(after_completion)
+    assert e.attempts('w000002') == []
+    with pytest.raises(ValueError, match='approve'):
+        batch.execute_batch(e, None, 2, proposal['approval_token'])

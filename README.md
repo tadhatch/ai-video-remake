@@ -1072,3 +1072,6 @@ against their corrected frame sequence.
 [Phase 7D.1 extended acceptance](docs/phase7d1-extended-acceptance.md)
 adds a deterministic 240-frame fixture and scenario-level review across
 skipped windows, padding, sustained repairs and actual ownership changes.
+
+[Phase 7D.2 long-duration acceptance](docs/phase7d2-long-duration.md)
+adds a two-minute fixture and explicitly approved sequential batches.

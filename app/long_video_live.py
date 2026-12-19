@@ -81,15 +81,21 @@ class LiveExecution(Execution):
                 raise ValueError('Another long-video job owns the CUDA transport') from error
             yield
 
-    def advance(self, window=None, *, limit=1, fault=None, retry=False, resume=False, approve_live=False):
+    @contextmanager
+    def submission_session(self, *, approve_live=False):
         if not approve_live:
             raise ValueError('Live work requires --approve-live for this command')
         if not self.models or not self.models.is_dir():
             raise ValueError('Set --models to the existing Wan checkpoint directory')
+        with self.transport_lock(), super().submission_session():
+            yield
+
+    def advance(self, window=None, *, limit=1, fault=None, retry=False, resume=False, approve_live=False,
+                require_planned=False):
         if fault or limit != 1 or (not resume and not window):
             raise ValueError('Live execution accepts one explicitly named window per command')
-        with self.transport_lock():
-            return super().advance(window, limit=1, retry=retry, resume=resume)
+        return super().advance(window, limit=1, retry=retry, resume=resume, require_planned=require_planned,
+                               approve_live=approve_live)
 
     def native_path(self, state):
         return self.project / 'native-video' / f'lv-{state["attempt_id"]}'

@@ -438,36 +438,48 @@ class Execution:
             ready.rename(folder)
         return folder, state
 
-    def advance(self, window=None, *, limit=1, fault=None, retry=False, resume=False):
+    @contextmanager
+    def submission_session(self, *, approve_live=False):
         self.approval()
+        with self.lock(), Manifest.open(self.video, readonly=True) as manifest, manifest.writer():
+            yield
+
+    def advance(self, window=None, *, limit=1, fault=None, retry=False, resume=False, require_planned=False,
+                approve_live=False):
+        with self.submission_session(approve_live=approve_live):
+            return self._advance_locked(window, limit=limit, fault=fault, retry=retry, resume=resume,
+                                        require_planned=require_planned)
+
+    def _advance_locked(self, window=None, *, limit=1, fault=None, retry=False, resume=False, require_planned=False):
         if limit < 1 or (window and limit != 1):
             raise ValueError('Use a positive limit and at most one attempt for a specific window')
-        with self.lock(), Manifest.open(self.video, readonly=True) as manifest, manifest.writer():
-            self.preflight()
-            states = self.status()['windows']
-            unresolved = [(wid, *self.attempts(wid)[-1]) for wid, entry in states.items()
-                          if entry['status'] in UNRESOLVED]
-            if unresolved:
-                if not resume or len(unresolved) != 1:
-                    raise ValueError('An unresolved attempt blocks new submissions. Use resume to reconcile it.')
-                return [self.recover(*unresolved[0])]
-            if resume:
-                return []
-            for wid, entry in states.items():
-                if entry['status'] == 'completed':
-                    self.verify_window(wid)
-            failures = [wid for wid, entry in states.items()
-                        if entry['status'] in ('blocked', 'failed', 'corrupt')]
-            if failures and (not retry or failures != [window]):
-                raise ValueError('A failed, blocked or corrupt attempt blocks new work. Inspect its receipt.')
-            targets = [window] if window else [wid for wid, entry in states.items() if entry['status'] == 'planned']
-            results = []
-            for wid in targets[:limit]:
-                result = self.start(wid, fault, retry)
-                results.append(result)
-                if result['status'] not in ('completed', 'skipped'):
-                    break
-            return results
+        self.preflight()
+        states = self.status()['windows']
+        unresolved = [(wid, *self.attempts(wid)[-1]) for wid, entry in states.items()
+                      if entry['status'] in UNRESOLVED]
+        if unresolved:
+            if not resume or len(unresolved) != 1:
+                raise ValueError('An unresolved attempt blocks new submissions. Use resume to reconcile it.')
+            return [self.recover(*unresolved[0])]
+        if resume:
+            return []
+        for wid, entry in states.items():
+            if entry['status'] == 'completed':
+                self.verify_window(wid)
+        failures = [wid for wid, entry in states.items()
+                    if entry['status'] in ('blocked', 'failed', 'corrupt')]
+        if failures and (not retry or failures != [window]):
+            raise ValueError('A failed, blocked or corrupt attempt blocks new work. Inspect its receipt.')
+        if require_planned and (window not in states or states[window]['status'] != 'planned'):
+            raise ValueError('Batch window must still be planned under the execution lock')
+        targets = [window] if window else [wid for wid, entry in states.items() if entry['status'] == 'planned']
+        results = []
+        for wid in targets[:limit]:
+            result = self.start(wid, fault, retry)
+            results.append(result)
+            if result['status'] not in ('completed', 'skipped'):
+                break
+        return results
 
     def verify_window(self, window):
         attempts = self.attempts(window)

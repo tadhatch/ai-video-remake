@@ -4,6 +4,7 @@ from hashlib import sha256
 from dataclasses import replace
 from html import escape
 from pathlib import Path
+from time import monotonic
 from tempfile import TemporaryDirectory
 
 import cv2
@@ -61,6 +62,7 @@ def render_videos(execution, folder, series):
     results = {}
     with Manifest.open(execution.video, readonly=True) as manifest:
         for profile in ('master', 'comparison'):
+            started = monotonic()
             settings = {'profile': profile, 'partial': True, 'audio': 'auto', 'crf': 19, 'preset': 'medium',
                         'magnify': False, 'masks': False, 'annotate': False}
             original = video_assembly.build_assembly(manifest, Path(execution.plan['source']['source']),
@@ -82,6 +84,7 @@ def render_videos(execution, folder, series):
                         for _, payload in decode_frames(output, stream['index'], list(range(len(series))))]
                 (path / 'duration.bsf').rename(folder / f'{profile}.duration.bsf')
             video_assembly.check_inputs(plan)
+            results[profile]['assembly_and_verification_seconds'] = round(monotonic() - started, 3)
     return results
 
 
